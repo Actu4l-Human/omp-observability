@@ -1,0 +1,23 @@
+{
+  "schema": 2,
+  "revision": "example-1",
+  "identity": {
+    "user": "operator",
+    "device": "workstation"
+  },
+  "project": "development",
+  "validationProject": "validation",
+  "caps": {
+    "system": 262144,
+    "input": 262144,
+    "output": 262144,
+    "args": 262144,
+    "result": 262144
+  },
+  "retentionDays": 30,
+  "budgets": {
+    "dailyUSD": 10,
+    "monthlyUSD": 150
+  },
+  "phoenixOrigin": "https://phoenix.example.invalid"
+}

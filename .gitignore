@@ -1,0 +1,7 @@
+node_modules/
+.env*
+connection.json
+settings.json
+*.log
+*.jsonl
+.DS_Store

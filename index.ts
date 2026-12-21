@@ -1,0 +1,1706 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Capture is disabled until the active OMP profile explicitly opts in.
+// One transport for enriched host events. Only OMP can configure its built-in OTLP provider.
+import type { ExtensionAPI, ExtensionContext, ExtensionEvent } from "@oh-my-pi/pi-coding-agent";
+import { realpathSync, readSync, lstatSync, fstatSync, writeFileSync, renameSync, unlinkSync, readdirSync, linkSync, openSync, closeSync, fchmodSync, constants } from "node:fs";
+import { resolve, join, dirname, isAbsolute } from "node:path";
+import { homedir } from "node:os";
+import pkg from "./package.json" with { type: "json" };
+import { createHash, randomBytes } from "node:crypto";
+import { Buffer } from "node:buffer";
+type Attr = Record<string,string|number|boolean>;
+type Span = {traceId:string;spanId:string;parentSpanId?:string;name:string;kind:number;startTimeUnixNano:string;endTimeUnixNano?:string;attributes?:unknown[];status?:{code:number}};
+type Observation=(event:ExtensionEvent,ctx:ExtensionContext)=>void;
+type AgentStream={
+  handlers:Record<string,Observation>;identify:(ctx:ExtensionContext)=>void;close:(status:CaptureStatus|"unknown",incomplete?:boolean)=>void;
+  journal:(ctx:ExtensionContext,baseline?:boolean)=>void;
+  discard:()=>void;recent:string[];readonly agentId?:string;readonly agentKind?:string;readonly run?:Span;readonly sid?:string;
+  readonly usage:Record<string,number>;readonly runCount:number;readonly lastRequest?:UsageEvent;
+};
+function objectFields(value:unknown):Record<string,unknown>{
+  return value!==null&&typeof value==="object"?value as Record<string,unknown>:{};
+}
+const now=()=>(BigInt(Date.now())*1000000n).toString();
+const version=pkg.version;
+const num=(v:unknown)=>typeof v==="number" && Number.isFinite(v) && v>=0?v:undefined;
+const secretId=/(?:^|[/:._-])(?:sk[-_]|gh[pousr]_|github_pat_|AKIA|ASIA|AIza[\w-]{20}|xox[baprs]-|eyJ[A-Za-z0-9_-]{8}|[a-fA-F0-9]{32,})(?:[\w.-]*)(?:$|[/:])/i;
+const label=(v:unknown)=>typeof v==="string" && /^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,99}$/.test(v) &&
+  !/^(?:[a-z]:\/)|\/\/|(?:^|[/:])\.{1,2}(?:[/:]|$)/i.test(v) && !secretId.test(v)?v:undefined;
+function readText(v:any,depth=0):string {
+  if(typeof v==="string")return v;
+  if(Array.isArray(v))return v.slice(0,256).flatMap(x=>typeof x==="string"?[x]:x?.type==="text"&&typeof x.text==="string"?[x.text]:[]).join("\n");
+  if(depth<3&&v && typeof v==="object")return readText(v.content??v.text,depth+1);
+  return "";
+}
+type WireAttribute={key:string;value:{intValue:string}|{doubleValue:number}|{boolValue:boolean}|{stringValue:string}};
+function attrs(a:Attr):WireAttribute[]{
+  return Object.entries(a).map(([key,v])=>({key,value:typeof v==="number"?(Number.isSafeInteger(v)?{intValue:String(v)}:{doubleValue:v}):typeof v==="boolean"?{boolValue:v}:{stringValue:v}}));
+}
+type Limits={system:number;input:number;output:number;args:number;result:number};
+type ClientConfig={
+  schema:2;revision:string;identity:{user:string;device:string};project:string;validationProject:string;
+  caps:Limits;retentionDays:number;budgets:{dailyUSD:number;monthlyUSD:number};
+  phoenixOrigin:string;phoenixProjects?:Record<string,string>;promptVersion?:string;
+};
+type Installation={windows:boolean;instance:string;settingsFile:string;home:string;controlDir?:string};
+type Settings=Installation & {
+  enabled:boolean;project:string;caps:Limits;identity:ClientConfig["identity"];revision:string;
+  reason:string;cwd:string;source:string;config?:ClientConfig;
+};
+const cleanId=(v:any)=>typeof v==="string"&&/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$/.test(v)&&!secretId.test(v);
+const canon=(path:string)=> (realpathSync.native??realpathSync)(path);
+function must(ok:unknown){if(!ok)throw Error("Invalid telemetry settings");}
+function shape(o:any,keys:string[],optional:string[]=[]){
+  must(o && typeof o==="object" && !Array.isArray(o) && keys.every(k=>Object.hasOwn(o,k))
+    && Object.keys(o).every(k=>keys.includes(k)||optional.includes(k)));
+}
+function keyPath(path:string,win:boolean){
+  const s=win?path.replaceAll("\\","/"):path;
+  return (win||/^\/mnt\/[a-z](\/|$)/i.test(s)?s.toLowerCase():s).replace(/\/+$/,"")||"/";
+}
+function statOrMissing(path:string){
+  try{return lstatSync(path);}catch(e:any){if(e?.code==="ENOENT"||e?.code==="ENOTDIR")return;throw e;}
+}
+export function parseSettings(source:string):ClientConfig {
+  must(Buffer.byteLength(source)<=65536);
+  const cfg:ClientConfig=JSON.parse(source.replace(/^\uFEFF/,""));
+  shape(cfg,["schema","revision","identity","project","validationProject","caps","retentionDays","budgets","phoenixOrigin"],
+    ["promptVersion","phoenixProjects"]);
+  must(cfg.schema===2&&cleanId(cfg.revision)&&cleanId(cfg.project)&&cleanId(cfg.validationProject)&&cfg.project!==cfg.validationProject);
+  shape(cfg.identity,["user","device"]);
+  must(cleanId(cfg.identity.user)&&cleanId(cfg.identity.device));
+  shape(cfg.caps,["system","input","output","args","result"]);
+  must(Object.values(cfg.caps).every(n=>Number.isInteger(n)&&n>=256&&n<=1048576));
+  must(Number.isInteger(cfg.retentionDays)&&cfg.retentionDays>=1&&cfg.retentionDays<=365);
+  shape(cfg.budgets,["dailyUSD","monthlyUSD"]);
+  must(Object.values(cfg.budgets).every(n=>num(n)!==undefined));
+  if(cfg.promptVersion!==undefined)must(cleanId(cfg.promptVersion));
+  must(typeof cfg.phoenixOrigin==="string"&&/^https:\/\/(?:[a-zA-Z0-9.-]+|\[[a-fA-F0-9:]+\])(?::\d{1,5})?\/?$/.test(cfg.phoenixOrigin));
+  cfg.phoenixOrigin=new URL(cfg.phoenixOrigin).origin;
+  if(cfg.phoenixProjects!==undefined){
+    shape(cfg.phoenixProjects,[],Object.keys(cfg.phoenixProjects??{}));
+    must(Object.entries(cfg.phoenixProjects).every(([k,v])=>cleanId(k)&&typeof v==="string"&&/^(?:[1-9][0-9]{0,9}|UHJvamVjdD[A-Za-z0-9_-]{2,32}={0,2})$/.test(v)));
+  }
+  return cfg;
+}
+function emergency(base:Installation){return join(dirname(base.settingsFile),"DISABLED");}
+function readSmall(path:string,max=65536,singleLink=false){
+  const st=statOrMissing(path);
+  if(!st)return;
+  if(!st.isFile()||st.size>max)throw Error();
+  const fd=openSync(path,constants.O_RDONLY|(constants.O_NOFOLLOW??0)|(constants.O_NONBLOCK??0));
+  try{
+    const opened=fstatSync(fd);
+    if(!opened.isFile()||opened.dev!==st.dev||opened.ino!==st.ino||opened.size>max||(singleLink&&opened.nlink!==1))throw Error();
+    const bytes=Buffer.allocUnsafe(opened.size+1);
+    let offset=0;
+    while(offset<bytes.length){
+      const n=readSync(fd,bytes,offset,bytes.length-offset,null);
+      if(!n)break;
+      offset+=n;
+    }
+    if(offset!==opened.size)throw Error();
+    return new TextDecoder("utf-8",{fatal:true,ignoreBOM:true}).decode(bytes.subarray(0,offset));
+  }finally{closeSync(fd);}
+}
+function directory(path:string){
+  if(!isAbsolute(path)||!lstatSync(path).isDirectory()||keyPath(resolve(path),process.platform==="win32")!==keyPath(canon(path),process.platform==="win32"))throw Error();
+  return path;
+}
+function readSource(base:Installation){
+  directory(dirname(base.settingsFile));
+  const source=readSmall(base.settingsFile);
+  if(source===undefined)throw Error();
+  return source;
+}
+function control(base:Installation,source:string){
+  if(base.controlDir===undefined)return "not configured";
+  try{
+    const dir=directory(base.controlDir);
+    if(statOrMissing(join(dir,"DISABLED")))return "central stop";
+    const shared=readSmall(join(dir,"settings.json"));
+    if(shared===undefined&&statOrMissing(join(dir,"policy.json")))return "legacy central settings are unsupported";
+    if(shared!==undefined&&shared!==source)return "central settings differ • synchronize and restart";
+    return "ready";
+  }catch{return "central control unavailable";}
+}
+const approvedControl=["ready","not configured"];
+function validationDirectory(root:string,base:Installation){
+  const key=keyPath(root,base.windows);
+  const validation=keyPath(join(base.home,"otel-admin","omp-validation"),base.windows);
+  return key===validation||key.startsWith(validation+"/");
+}
+export function resolveSettings(base:Installation,cwd:string,source=readSource(base)):Settings {
+  const config=parseSettings(source), root=canon(cwd),test=validationDirectory(root,base);
+  const cfg:Settings={...base,source,config,cwd:root,enabled:true,reason:test?"validation":"default",
+    project:test?config.validationProject:config.project,caps:config.caps,identity:config.identity,revision:config.revision};
+  const why=stopReason(cfg);
+  if(why){cfg.reason=why;cfg.enabled=false;}
+  return cfg;
+}
+function connection(dir:string){
+  const root=directory(dir);
+  const stat=lstatSync(root);
+  if(process.platform!=="win32")must(stat.uid===process.getuid?.()&&!(stat.mode&0o077));
+  const file=join(root,"connection.json");
+  must(privateState(file));
+  const raw=readSmall(file,8192,true);
+  must(raw!==undefined);
+  const value=JSON.parse(raw!.replace(/^\uFEFF/,""));
+  shape(value,["capture","endpoint","instance","token"],["controlDir"]);
+  must(value.capture==="full"&&cleanId(value.instance));
+  must(typeof value.token==="string"&&/^[0-9a-f]{64}$/.test(value.token));
+  must(typeof value.endpoint==="string"&&/^https:\/\/[a-zA-Z0-9.-]+(:[0-9]{1,5})?$/.test(value.endpoint));
+  const url=new URL(value.endpoint);
+  must(url.origin===value.endpoint&&!url.hostname.endsWith(".invalid"));
+  if(value.controlDir!==undefined)directory(value.controlDir);
+  return {instance:value.instance as string,origin:url.origin,key:value.token as string,
+          controlDir:value.controlDir as string|undefined,stamp:createHash("sha256").update(raw!).digest("hex")};
+}
+function approved(ctx:ExtensionContext,_cfg:Settings){
+  return !!ctx?.agent?.kind&&!!ctx.cwd&&isAbsolute(ctx.cwd)&&process.env.NODE_TLS_REJECT_UNAUTHORIZED!=="0";
+}
+function stopReason(base:Installation & {source:string}){
+  const central=control(base,base.source);
+  if(!approvedControl.includes(central))return central;
+  if(!base.settingsFile)return;
+  if(statOrMissing(emergency(base)))return "persistent disable";
+  if(statOrMissing(join(dirname(base.settingsFile),"transaction.json")))return "unfinished settings update";
+}
+function denial(cfg:Settings){
+  try{
+    const why=stopReason(cfg);
+    if(why)return why;
+    if(cfg.enabled===false)return cfg.reason;
+    if(cfg.settingsFile&&readSource(cfg)!==cfg.source)return "installed settings changed • restart OMP";
+  }catch{return "installed settings unavailable";}
+}
+const day=86400000, usageMaxBytes=16*1024*1024, usageMaxRows=50000;
+const hexId=(v:unknown):v is string=>typeof v==="string"&&/^[0-9a-f]{32}$/.test(v)&&!/^0+$/.test(v);
+// Native identifiers are opaque, not necessarily hex. Never use them as filenames or metric labels.
+function hostId(value:unknown){
+  if(typeof value!=="string"||!/^[a-zA-Z0-9][a-zA-Z0-9_.:/@+~-]{0,255}$/.test(value)||
+     /\/\/|(?:^|[/:])\.{1,2}(?:[/:]|$)|^(?:sk[-_]|gh[pousr]_|github_pat_|AKIA|ASIA|AIza|xox[baprs]-)/i.test(value))return;
+  return value;
+}
+function toolId(value:unknown){
+  // OMP encodes OpenAI Responses tool calls as callId|itemId.
+  if(typeof value!=="string")return;
+  const parts=value.split("|");
+  if(parts.length<=2&&parts.every(part=>hostId(part)))return value;
+}
+function attributesForIds(ids:Record<string,string|undefined>):Attr{
+  const result:Attr={};
+  for(const [key,value] of Object.entries(ids))if(value!==undefined)result[key]=value;
+  return result;
+}
+const journalKinds:Record<string,true>={model_usage:true,"spotlight:shape":true,"spotlight:find":true,
+  tool_approval_requested:true,tool_approval_resolved:true,model_change:true,thinking_level_change:true};
+function spotlightResult(sp:Record<string,unknown>){
+  const plain=num(sp.plainTokens),out=num(sp.outTokens);
+  if(plain===undefined||out===undefined)return;
+  const saved=typeof sp.savedTokens==="number"&&Number.isFinite(sp.savedTokens)?sp.savedTokens:0;
+  const outcome=sp.holdout===true?"held_out":saved!==0?"applied":"unchanged";
+  const dims={"omp.spotlight.outcome":outcome,"omp.spotlight.arm":sp.scoreFree===true?"score_free":"spotlight"};
+  const steps=Array.isArray(sp.steps)?sp.steps.slice(0,8).map(label).filter(Boolean).join(","):"";
+  const span:Attr={...dims,"omp.spotlight.plain_tokens":plain,"omp.spotlight.out_tokens":out,"omp.spotlight.saved_tokens":saved};
+  const read=num(sp.inTokens);
+  if(read!==undefined)span["omp.spotlight.in_tokens"]=read;
+  if(steps)span["omp.spotlight.steps"]=steps;
+  return {dims,span,metrics:{"omp.spotlight.results":1,"omp.spotlight.plain_tokens":plain,
+    "omp.spotlight.out_tokens":outcome==="unchanged"?undefined:out}};
+}
+function ledgerKey(row:UsageEvent){
+  return JSON.stringify([row.project,row.session,row.trace,row.spanId,row.id]);
+}
+function spoolKey(row:UsageEvent){
+  return createHash("sha256").update(ledgerKey(row)).digest("hex").slice(0,32);
+}
+const stopLabels=["stop","length","toolUse","error","aborted"] as const;
+type StopLabel=typeof stopLabels[number];
+const stopLabel=(v:unknown):v is StopLabel=>stopLabels.some(s=>s===v);
+type CaptureStatus="ok"|"error"|"aborted";
+type UsageEvent={
+  id:string;time:string;session?:string;trace:string;spanId?:string;project:string;provider:string;model:string;
+  status:CaptureStatus;durationMs?:number;stopReason?:StopLabel;requestId?:string;promptVersion?:string;purpose?:string;
+  responseId?:string;agentId?:string;parentAgentId?:string;entryId?:string;
+  requestedModel?:string;upstreamModel?:string;upstreamProvider?:string;serviceTier?:string;fallback?:boolean;
+  ttftMs?:number;longestSilenceMs?:number;providerRetries?:number;retryDelayMs?:number;reasoningTokens?:number;
+  contextTokens?:number;attempt?:number;input?:number;output?:number;cacheRead?:number;cacheWrite?:number;tokens?:number;usd?:number;
+};
+const usageNumbers=["attempt","input","output","cacheRead","cacheWrite","tokens","usd","ttftMs",
+  "longestSilenceMs","providerRetries","retryDelayMs","reasoningTokens","contextTokens"] as const;
+function isoTime(v:unknown){
+  if(typeof v!=="string"||!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?Z$/.test(v))return NaN;
+  return Date.parse(v);
+}
+function privateState(path:string,allowPublishing=false){
+  const st=statOrMissing(path);
+  if(st&&(!st.isFile()||(st.nlink!==1&&!(allowPublishing&&st.nlink===2))||(process.platform!=="win32"&&
+      ((st.mode&0o077)!==0||st.uid!==process.getuid?.()))))throw Error();
+  return st;
+}
+function stateDirectory(cfg:Settings){
+  const path=directory(dirname(cfg.settingsFile)), st=lstatSync(path);
+  if(process.platform!=="win32"&&((st.mode&0o077)!==0||st.uid!==process.getuid?.()))throw Error();
+  return path;
+}
+function publish(path:string,data:string,mode=0o600,replace=false){
+  const tmp=join(dirname(path),".otel-"+randomBytes(12).toString("hex")+".part");
+  const fd=openSync(tmp,"wx",0o600);
+  try{
+    try{
+      writeFileSync(fd,data);
+      if(mode!==0o600&&process.platform!=="win32")fchmodSync(fd,mode);
+    }finally{closeSync(fd);}
+    if(replace)renameSync(tmp,path);
+    else linkSync(tmp,path); // Publish a complete file while refusing to overwrite another writer.
+  }finally{if(statOrMissing(tmp))unlinkSync(tmp);}
+}
+function normalizeUsage(v:any){
+  if(!v||!hostId(v.id)||!hexId(v.trace)||!cleanId(v.project)||!label(v.provider)||!label(v.model)||
+      !["ok","error","aborted"].includes(v.status)||(num(v.durationMs)===undefined&&!(v.durationMs===undefined&&label(v.purpose))))return;
+  const row:UsageEvent={id:v.id,time:v.time,trace:v.trace,project:v.project,provider:v.provider,model:v.model,
+    status:v.status,durationMs:v.durationMs};
+  for(const k of ["session","requestId","responseId","agentId","parentAgentId","entryId"] as const){
+    const value=hostId(v[k]);if(value)row[k]=value;
+  }
+  if(typeof v.spanId==="string"&&/^[0-9a-f]{16}$/.test(v.spanId))row.spanId=v.spanId;
+  for(const k of usageNumbers)if(num(v[k])!==undefined&&(k!=="attempt"||Number.isSafeInteger(v[k])&&v[k]>0))row[k]=v[k];
+  if(stopLabel(v.stopReason))row.stopReason=v.stopReason;
+  for(const k of ["requestedModel","upstreamModel","upstreamProvider","serviceTier","promptVersion","purpose"] as const){
+    const value=label(v[k]);if(value)row[k]=value;
+  }
+  if(v.fallback===true)row.fallback=true;
+  return row;
+}
+function readUsage(path:string,retention:number,time:number,allowPublishing=false){
+  const source=privateState(path,allowPublishing)?readSmall(path,usageMaxBytes)??"":"",rows:UsageEvent[]=[];
+  let expiresAfter=Infinity;
+  const seen=new Set<string>();
+  for(const line of source.split("\n")){
+    if(!line||line.length>8192)continue;
+    try{
+      const v=JSON.parse(line), at=isoTime(v?.time);
+      if(!Number.isFinite(at)||at>time+60000||at<time-retention)continue;
+      const row=normalizeUsage(v);
+      if(!row)continue;
+      const key=ledgerKey(row);
+      if(seen.has(key))continue;
+      seen.add(key);rows.push(row);
+      if(at+retention<expiresAfter)expiresAfter=at+retention;
+    }catch{} // Incomplete/malformed lines never become report fields.
+  }
+  return {source,rows,expiresAfter};
+}
+function encodeUsage(rows:UsageEvent[]){
+  return rows.length?rows.map(v=>JSON.stringify(v)).join("\n")+"\n":"";
+}
+class UsageBusy extends Error {}
+const pendingUsageName=/^usage-pending-[a-f0-9]{32}\.jsonl$/, usageExportName=/^usage-export-[0-9a-f]+\.jsonl$/;
+type UsageFileScan={stamp:string;expiresAfter:number};
+type UsageScan={dir:string;identity:string;retention:number;files:Map<string,UsageFileScan>;time:number};
+type UsageMaintenance={last?:UsageScan};
+type UsageResult={rows:UsageEvent[];filename?:string;write:"deferred"|"saturated"|"stored"|"cleanup failed"};
+function usageFileStamp(path:string){
+  try{
+    const s=lstatSync(path,{bigint:true});
+    return `${s.dev}:${s.ino}:${s.mode}:${s.nlink}:${s.uid}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`;
+  }catch(e:any){if(e?.code==="ENOENT")return "missing";throw e;}
+}
+function localUsage(cfg:Settings, append?:UsageEvent, createExport=false, maintenance?:UsageMaintenance):UsageResult{
+  if(!cfg.settingsFile)throw Error();
+  const dir=stateDirectory(cfg), path=join(dir,"usage.jsonl"), lock=join(dir,"usage.lock");
+  const retention=(cfg.config?.retentionDays??30)*day;
+  if(append){
+    const normalized=normalizeUsage(append);
+    if(!normalized||!Number.isFinite(isoTime(normalized.time)))throw Error();
+    append=normalized;
+  }
+  // Publish complete owner records so an interrupted writer can be identified by the operator.
+  try{publish(lock,`${process.pid}\n`);}
+  catch(e:any){
+    if(e?.code!=="EEXIST")throw e;
+    if(!append)throw new UsageBusy();
+    // Another process may be compacting a large history. Never block the OMP event loop.
+    const name=`usage-pending-${spoolKey(append)}.jsonl`, target=join(dir,name);
+    const deferred=readdirSync(dir).filter(n=>pendingUsageName.test(n));
+    // A de-duplication check may see two links during another writer's atomic publish.
+    // Only this read tolerates that state; merge/unlink still requires a private single link.
+    const alreadyDeferred=()=>{
+      const [row]=readUsage(target,retention,Date.now(),true).rows;
+      return row&&ledgerKey(row)===ledgerKey(append);
+    };
+    if(deferred.includes(name)&&alreadyDeferred())return {rows:[],write:"deferred"};
+    if(deferred.length>=128)return {rows:[],write:"saturated"};
+    try{publish(target,JSON.stringify(append)+"\n");}
+    catch(error:any){if(error?.code!=="EEXIST"||!alreadyDeferred())throw error;}
+    return {rows:[],write:"deferred"};
+  }
+  let appendCommitted=false;
+  function underLock():UsageResult{
+    const time=Date.now(),st=privateState(path),line=append?JSON.stringify(append)+"\n":"";
+    if(append&&(st?.size??0)+Buffer.byteLength(line)<=usageMaxBytes){
+      const flags=constants.O_WRONLY|constants.O_APPEND|constants.O_CREAT|(constants.O_NOFOLLOW??0);
+      const fd=openSync(path,flags,0o600);
+      try{
+        const opened=fstatSync(fd);
+        if(!opened.isFile()||opened.nlink!==1||(st&&(opened.dev!==st.dev||opened.ino!==st.ino)))throw Error();
+        writeFileSync(fd,line);
+        appendCommitted=true;
+      }finally{closeSync(fd);}
+      return {rows:[],filename:undefined,write:"stored" as const};
+    }
+    const names=readdirSync(dir);
+    const deferred=names.filter(n=>pendingUsageName.test(n));
+    const exports=names.filter(n=>usageExportName.test(n)).sort();
+    let previous:UsageScan|undefined,candidate:UsageScan|undefined;
+    if(maintenance){
+      const d=lstatSync(dir,{bigint:true}),identity=`${d.dev}:${d.ino}`;
+      previous=maintenance.last;
+      if(previous?.dir!==dir||previous.identity!==identity||previous.retention!==retention||time<previous.time)previous=undefined;
+      candidate={dir,identity,retention,files:new Map(),time};
+    }
+    function scan(file:string,recheck=false){
+      const stamp=candidate?usageFileStamp(file):undefined,prior=previous?.files.get(file);
+      if(prior&&!recheck&&time<prior.expiresAfter&&prior.stamp===stamp){
+        candidate?.files.set(file,prior);
+        return;
+      }
+      return {stored:readUsage(file,retention,time),stamp};
+    }
+    let rows:UsageEvent[]=[];
+    const ledger=scan(path,deferred.length>0);
+    if(ledger){
+      const {stored,stamp}=ledger;
+      if(deferred.length){
+        const seen=new Set(stored.rows.map(ledgerKey));
+        for(const name of deferred){
+          const [row]=readUsage(join(dir,name),retention,time).rows;
+          if(!row)continue;
+          const key=ledgerKey(row);
+          if(!seen.has(key)&&(name===`usage-pending-${spoolKey(row)}.jsonl`||(!row.spanId&&name===`usage-pending-${row.id}.jsonl`))){
+            seen.add(key);stored.rows.push(row);
+          }
+        }
+        stored.rows.sort((a,b)=>Date.parse(a.time)-Date.parse(b.time));
+      }
+      if(append)stored.rows.push(append);
+      if(stored.rows.length>usageMaxRows)stored.rows.splice(0,stored.rows.length-usageMaxRows);
+      let data=encodeUsage(stored.rows);
+      while(Buffer.byteLength(data)>usageMaxBytes){
+        stored.rows.splice(0,Math.ceil(stored.rows.length/8));data=encodeUsage(stored.rows);
+      }
+      if(data!==stored.source)publish(path,data,0o600,true);
+      else if(stamp!==undefined)candidate?.files.set(path,{stamp,expiresAfter:stored.expiresAfter});
+      appendCommitted=!!append;
+      // Remove only after committing the deduplicated ledger. A crash can leave a safe repeat.
+      for(const name of deferred)unlinkSync(join(dir,name));
+      if(!maintenance)rows=stored.rows.filter(v=>v.project===cfg.project);
+    }
+    const excess=exports.splice(0,Math.max(0,exports.length-(createExport?7:8)));
+    for(const name of exports){
+      const file=join(dir,name),entry=scan(file);
+      if(!entry)continue;
+      const {stored,stamp}=entry,remaining=encodeUsage(stored.rows);
+      if(!remaining)excess.push(name);
+      else if(remaining!==stored.source)publish(file,remaining,0o600,true);
+      else if(stamp!==undefined)candidate?.files.set(file,{stamp,expiresAfter:stored.expiresAfter});
+    }
+    for(const name of excess){const file=join(dir,name);if(privateState(file))unlinkSync(file);}
+    let filename:string|undefined;
+    if(createExport){filename="usage-export-"+time.toString(16)+randomBytes(6).toString("hex")+".jsonl";publish(join(dir,filename),encodeUsage(rows));}
+    // Only snapshot metadata for files left unchanged. A new pending row always forces a ledger
+    // rescan; unchanged exports can be skipped independently, but reports always read from disk.
+    if(maintenance)maintenance.last=candidate;
+    return {rows,filename,write:"stored"};
+  }
+  try{
+    try{return underLock();}finally{unlinkSync(lock);}
+  }catch(e){
+    if(maintenance)maintenance.last=undefined;
+    if(!appendCommitted)throw e;
+    return {rows:[],write:"cleanup failed"};
+  }
+}
+const disabled="Observability disabled. To opt in, configure observability/connection.json and settings.json in the active agent directory and restart OMP. Full capture includes prompts, replies, paths and tool data.";
+function inactive(pi:ExtensionAPI,message:string){
+  pi.registerCommand("otel",{description:message,handler:async(_args,ctx)=>ctx.ui.notify(message,"warning")});
+}
+export default async function observability(pi:ExtensionAPI){
+  const host=pi.pi?.VERSION;
+  const match=typeof host==="string"&&/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:\+[a-zA-Z0-9.-]+)?$/.exec(host);
+  if(!match||Number(match[1])<19||(Number(match[1])===19&&(Number(match[2])<8||
+       (Number(match[2])===8&&Number(match[3])<6)))){
+    inactive(pi,"Observability requires OMP 19.8.6 or newer. Capture disabled.");
+    return;
+  }
+  let agent:string;
+  try{
+    agent=pi.pi.getAgentDir();
+    must(isAbsolute(agent));
+  }catch{inactive(pi,"Observability disabled. Unable to identify the active OMP profile.");return;}
+  activate(pi,agent);
+}
+export function activate(pi:ExtensionAPI,agent:string){
+  const dir=join(agent,"observability");
+  let cfg:Settings, initial:ReturnType<typeof connection>;
+  try{
+    initial=connection(dir);
+    const {instance,controlDir}=initial;
+    cfg=resolveSettings({instance,controlDir,home:homedir(),windows:process.platform==="win32",
+      settingsFile:join(dir,"settings.json")},process.cwd());
+  }catch{inactive(pi,disabled);return;}
+  function current(){
+    try{return connection(dir).stamp===initial.stamp;}catch{return false;}
+  }
+  bind(pi,cfg,async()=>initial.key,approved,initial.origin,current);
+}
+// Only use an explicit session reference when joining independently rebound agents.
+// A registry label such as "Main" alone cannot distinguish concurrent OMP sessions.
+const activeParents=new Map<string,Span>();
+// Separate dependencies allow tests without real credentials or network access.
+export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promise<string>,allowed:typeof approved,origin:string,current:()=>boolean=()=>true) {
+  const instance=cfg.instance;
+  if(!cleanId(instance))return;
+  let token="",enabled=false,paused=false,reasonOff="inactive",closed=false;
+  let generation=0,sessionEpoch=0;
+  let cancellation=new AbortController();
+  let warnAt=0,notifyUI:ExtensionContext["ui"]|undefined,usageState="not checked";
+  let usageDeferred=0,usageSaturated=0,usageWriteFailures=0,usageLossWarnAt=-Infinity;
+  const usageLost=()=>usageSaturated+usageWriteFailures;
+  const usageCoverage=()=>usageLost()?` • incomplete local coverage: ${usageLost()} row(s) lost by this OMP instance`:"";
+  function reportUsageLoss(saturated:boolean){
+    if(saturated)usageSaturated++;else usageWriteFailures++;
+    usageState=saturated?"busy":"unavailable";
+    const time=Date.now();
+    if(time-usageLossWarnAt<30000)return;
+    usageLossWarnAt=time;
+    const reason=saturated?"pending ledger is full":"could not write to ledger";
+    try{notifyUI?.notify(`OTel local usage row lost: ${reason}${usageCoverage()} • /otel doctor`,"warning");}catch{}
+  }
+  const runtime=cfg.windows?"windows":process.platform==="linux"&&process.env.WSL_DISTRO_NAME?"wsl":process.platform;
+  const identity=cfg.identity;
+  function alert(msg:string,force=false){
+    if(force||Date.now()-warnAt>=30000){
+      warnAt=Date.now();
+      try{notifyUI?.notify("OTel "+msg+" • /otel status","warning");}catch{}
+    }
+  }
+  function indicator(){
+    try{notifyUI?.setStatus?.("omp-otel",enabled?"OTel: FULL":closed?undefined:"OTel: OFF");}catch{}
+  }
+  function discard(){
+    cancellation.abort();cancellation=new AbortController();
+    dropped+=queue.length;queue.length=0;queued=0;
+    metricDrops+=metricBacklogPoints;metricBacklog.length=0;metricBacklogPoints=metricBacklogBytes=0;
+    fields=new WeakMap();probeId="";
+    for(const child of children.values())child.discard();
+    children.clear();primary.discard();
+  }
+  function active(){
+    if(!enabled)return false;
+    const why=current()?denial(cfg):"connection changed or unavailable; restart OMP";
+    if(why){stop(why);alert(why,true);return false;}
+    return true;
+  }
+  let probeId="",lastProbe="",probing=false;
+  let accepted=0,points=0,metricDrops=0,lastTrace="-",warnings=0;
+  const clipped=new Set<string>();
+  let fields=new WeakMap<Span,Attr>();
+  let dropped=0,cut=0,queued=0,serial=0,advisorToolEvents=0;
+  const queue:{wire:string;bytes:number}[]=[];
+  let flight:Promise<void>|undefined;
+  // Only OTLP envelopes and synthetic probes need new IDs. Never generate an OMP identity.
+  function protocolId(length:16|32,sid?:string,entryId?:string,agentId?:string){
+    return createHash("sha256").update(JSON.stringify([instance,sid,entryId,agentId,process.pid,Date.now(),
+      String(process.hrtime.bigint()),++serial])).digest("hex").slice(0,length);
+  }
+  type LaneIdentity={sid?:string;entryId?:string;agentId?:string;agentName?:string;agentKind?:string;parentAgentId?:string;agentDepth?:number};
+  function newSpan(identityFields:LaneIdentity,name:string,kind:string,parent?:Span,client=false,event?:object):Span{
+    const {sid,entryId,agentId,agentName,agentKind,parentAgentId,agentDepth}=identityFields;
+    const nativeTrace=event&&"traceId" in event?event.traceId:undefined;
+    const nativeSpan=event&&"spanId" in event?event.spanId:undefined;
+    const traceId=parent?.traceId??(hexId(nativeTrace)?nativeTrace:protocolId(32,sid,entryId,agentId));
+    const spanId=nativeTrace===traceId&&typeof nativeSpan==="string"&&/^(?!0{16})[0-9a-f]{16}$/.test(nativeSpan)?nativeSpan:protocolId(16,sid,entryId,agentId);
+    const s={name,kind:client?3:1,traceId,spanId,parentSpanId:parent?.spanId,startTimeUnixNano:now()};
+    fields.set(s,{...(probeId?{"step9.run_id":probeId}:{}),"user.id":identity.user,"omp.runtime":runtime,"omp.device":identity.device,
+      "openinference.span.kind":kind,"omp.extension.version":version,"omp.project":project,...attributesForIds({
+        "session.id":sid,"gen_ai.conversation.id":sid,"gen_ai.agent.id":agentId,"gen_ai.agent.name":agentName,
+        "omp.agent.kind":agentKind,"omp.agent.parent_id":parentAgentId,"omp.entry.id":entryId}),
+      ...(agentDepth!==undefined?{"omp.agent.depth":agentDepth}:{})});
+    return s;
+  }
+  function capFor(s:Span,key:string){
+    if(key==="omp.system_prompt")return cfg.caps.system;
+    if(key==="input.value")return s.name==="tool.execute"?cfg.caps.args:cfg.caps.input;
+    if(key==="output.value")return s.name==="tool.execute"?cfg.caps.result:cfg.caps.output;
+    return 4096;
+  }
+  function mark(a:Attr,key:string){
+    if(!a["omp.clipped."+key])cut++;
+    a["omp.truncated"]=true;a["omp.clipped."+key]=true;clipped.add(key);
+  }
+  function addText(s:Span|undefined,key:string,v:unknown){
+    if(!s||!fields.has(s)||typeof v!=="string"||!v)return;
+    const a=fields.get(s)!, cap=capFor(s,key);
+    a["omp.original_units."+key]=v.length;
+    if(key==="omp.system_prompt"){
+      a["omp.system_prompt_sha256"]=createHash("sha256").update(v).digest("hex");
+      a["omp.system_prompt_chars"]=v.length;
+    }
+    if(v.length>cap)mark(a,key);
+    a[key]=v.slice(0,cap).replace(/[\uD800-\uDBFF]$/,"");
+  }
+  function args(s:Span,x:unknown){
+    if(x===undefined)return;
+    let count=0;
+    const visit=(v:any,d:number):any=>{
+      if(++count>512||d>8){fields.get(s)!["omp.truncated"]=true;return "[LIMIT]";}
+      if(typeof v==="string"){
+        if(v.length>cfg.caps.args)mark(fields.get(s)!,"input.value");
+        return v.slice(0,cfg.caps.args);
+      }
+      if(v===null||typeof v!=="object")return typeof v==="bigint"?String(v):v;
+      if(ArrayBuffer.isView(v)||["image","thinking","reasoning","audio"].includes(v.type))return "[OMITTED]";
+      const out:any=Array.isArray(v)?[]:Object.create(null);
+      for(const k of Object.keys(v)){
+        if(count>=512||k.length>512){fields.get(s)!["omp.truncated"]=true;break;}
+        count++;
+        out[k]=visit(v[k],d+1);
+      }
+      return out;
+    };
+    try{addText(s,"input.value",JSON.stringify(visit(x,0)));}catch{addText(s,"input.value","[UNAVAILABLE]");}
+  }
+  function finish(s:Span|undefined,extra:Attr={},failed=false){
+    if(!s||!fields.has(s))return;
+    s.endTimeUnixNano??=now();s.status??={code:failed?2:1};
+    const data:Attr={...fields.get(s),...extra};fields.delete(s);
+    const encode=()=>{s.attributes=attrs(data);return JSON.stringify(s);};
+    let wire=encode(), bytes=Buffer.byteLength(wire)+1;
+    // Bound the final UTF-8 wire size even for heavily escaped strings.
+    while(bytes>512000){
+      const key=["omp.system_prompt","output.value","input.value","omp.error"]
+        .filter(k=>typeof data[k]==="string"&&String(data[k]).length>0)
+        .sort((a,b)=>String(data[b]).length-String(data[a]).length)[0];
+      if(!key)break;
+      mark(data,key);
+      data[key]=String(data[key]).slice(0,Math.floor(String(data[key]).length/2)).replace(/[\uD800-\uDBFF]$/,"");
+      wire=encode();bytes=Buffer.byteLength(wire)+1;
+    }
+    if(bytes>512000||queued+bytes>8388608||queue.length>=512){dropped++;alert("span buffer full");return;}
+    queue.push({wire,bytes});queued+=bytes;
+    if(queued>256000||queue.length>=32)void flush();
+  }
+  // Only fixed routing labels and the validated client ID are allowed here.
+  // Credential-independent by construction. All dynamic content still uses attrs().
+  let project=cfg.project;
+  const service="omp",projectAttribute={stringValue:project};
+  const resource={attributes:[
+    {key:"service.name",value:{stringValue:service}},
+    {key:"service.instance.id",value:{stringValue:instance}},
+    {key:"openinference.project.name",value:projectAttribute},
+    {key:"user.id",value:{stringValue:identity.user}},
+    {key:"host.name",value:{stringValue:identity.device}},
+    {key:"omp.runtime",value:{stringValue:runtime}},
+    {key:"omp.extension.version",value:{stringValue:version}},
+    {key:"omp.config.revision",value:{stringValue:cfg.revision}}
+  ]};
+  const scope={name:"omp-full",version};
+  const traceBody=(spans:unknown[])=>({resourceSpans:[{resource,scopeSpans:[{scope,spans}]}]});
+  const metricBody=(metrics:unknown[])=>({resourceMetrics:[{resource,scopeMetrics:[{scope,metrics}]}]});
+  type Signal="metrics"|"traces";
+  type Outcome={accepted:number;rejected:number;uncertain:number;result:string};
+
+  const uncertain={traces:0,metrics:0};
+  const history:string[]=[];
+  function reason(err:any,timer:AbortSignal){
+    if(timer.aborted||err?.name==="TimeoutError")return "timeout";
+    const code=String(err?.code||err?.cause?.code||"");
+    if(/^(?:EAI_AGAIN|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|ECONNRESET|ECONNREFUSED|ECONNABORTED|EPIPE|ETIMEDOUT|ConnectionRefused|ConnectionClosed|SocketError|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET)$/.test(code))return code;
+    if(/TLS|CERT|SSL|ISSUER/i.test(code))return "TLS";
+    if(err?.name==="AbortError")return "aborted";
+    if(err instanceof SyntaxError)return "invalid-json";
+    return "transport-or-response";
+  }
+  async function post(signal:Signal,payload:object,n:number,healthReport=false):Promise<Outcome>{
+    const before=cancellation;
+    if(!active()||before!==cancellation||!token||process.env.NODE_TLS_REJECT_UNAUTHORIZED==="0"){
+      return {accepted:0,rejected:n,uncertain:0,result:"disabled"};
+    }
+    const started=performance.now(),timer=AbortSignal.timeout(10000);
+    const report=(msg:string,accepted=0,rejected=0)=>{
+      const unconfirmed=n-accepted-rejected;
+      if(!healthReport)uncertain[signal]+=unconfirmed;
+      const result=msg+"/"+Math.round(performance.now()-started)+"ms";
+
+      history.push(signal+"["+n+"] "+result);
+      if(history.length>10)history.shift();
+      if(msg!=="HTTP-200")alert(signal+" "+msg);
+      return {accepted,rejected,uncertain:unconfirmed,result};
+    };
+    let phase="request";
+    try{
+      const res=await fetch(new URL(origin+"/v1/"+signal),{method:"POST",
+        headers:{"content-type":"application/json","accept":"application/json","authorization":"Bearer "+token},
+        redirect:"error",keepalive:false,body:JSON.stringify(payload),signal:AbortSignal.any([timer,before.signal])});
+      phase="HTTP-"+res.status+"-body";
+      if(res.status!==200||!res.headers.get("content-type")?.toLowerCase().includes("application/json")){
+        try{await res.body?.cancel();}catch{}
+        return report("HTTP-"+res.status+(res.status===200?"-non-json":""),0,[400,401,403,404,405,413,415,422,429].includes(res.status)?n:0);
+      }
+      const obj:any=await res.json();
+      if(!obj||Array.isArray(obj)||typeof obj!=="object"||Object.keys(obj).some(k=>k!=="partialSuccess"))return report("bad-reply");
+      const p=obj.partialSuccess??{};
+      if(typeof p!=="object"||Array.isArray(p))return report("bad-reply");
+      const key=signal==="metrics"?"rejectedDataPoints":"rejectedSpans";
+      if(Object.keys(p).some(k=>k!==key&&k!=="errorMessage"))return report("bad-fields");
+      const raw=p[key]??0;
+      const bad=Number(raw);
+      if(!["number","string"].includes(typeof raw)||!/^\d+$/.test(String(raw))||!Number.isSafeInteger(bad)||bad<0||bad>n)return report("bad-count");
+      if(p.errorMessage||bad)warnings++;
+      return report(p.errorMessage||bad?"partial":"HTTP-200",n-bad,bad);
+    }catch(err){return report(phase+"-"+reason(err,timer));}
+  }
+  const pending=new Set<Promise<void>>();
+  type MetricPoint={asDouble:number;attributes:WireAttribute[];timeUnixNano:string;startTimeUnixNano?:string};
+  type MetricSeries={name:string;unit:string}&({gauge:{dataPoints:MetricPoint[]}}|
+    {sum:{aggregationTemporality:1;isMonotonic:true;dataPoints:MetricPoint[]}});
+  type MetricBatch={metrics:MetricSeries[];count:number;authorized?:()=>boolean;terminal?:boolean};
+  type QueuedMetrics=MetricBatch&{bytes:number;series:Map<string,MetricSeries>};
+  const metricBacklog:QueuedMetrics[]=[];
+  let metricBacklogPoints=0,metricBacklogBytes=0;
+  const metricBatchPoints=128,metricBatchBytes=96*1024;
+  const metricBufferPoints=1024,metricBufferBytes=768*1024;
+  const terminalReservePoints=64,terminalReserveBytes=64*1024;
+  function metricAttributes(dims:Attr,traceId?:string){
+    return attrs({"user.id":identity.user,"omp.runtime":runtime,"host.name":identity.device,"omp.project":project,...dims,
+      ...(probeId&&traceId?{"step9.run_id":probeId,"step9.trace_id":traceId}:{})});
+  }
+  function metricSeries(values:Record<string,number|undefined>,attributes:WireAttribute[],time:string,started:string){
+    const startTime=BigInt(time)>BigInt(started)?started:(BigInt(time)-1n).toString();
+    const metrics:MetricSeries[]=[];
+    for(const [name,value] of Object.entries(values)){
+      if(value===undefined)continue;
+      const rate=name.endsWith("tokens_per_second");
+      const unit=rate?"{token}/s":name.endsWith("_ms")?"ms":name.includes("usd")?"USD":name.includes("tokens")&&!name.endsWith(".missing")?"{token}":"1";
+      const point={asDouble:value,attributes,timeUnixNano:time};
+      const gauge=rate||name.endsWith("_ms")||/^omp\.(?:context|session|export)\./.test(name)||
+        (name.startsWith("omp.cache.")&&name!=="omp.cache.decisions");
+      metrics.push({name,unit,...(gauge?{gauge:{dataPoints:[point]}}:{sum:{aggregationTemporality:1,isMonotonic:true,dataPoints:[{...point,startTimeUnixNano:startTime}]}})});
+    }
+    return metrics;
+  }
+  function recordMetrics(values:Record<string,number|undefined>,started:string,dims:Attr={},traceId?:string,terminal=false){
+    if(!Object.values(values).some(v=>v!==undefined))return;
+    const metrics=metricSeries(values,metricAttributes(dims,traceId),now(),started);
+    queueMetrics({metrics,count:metrics.length,terminal},values["omp.export.dropped"]!==undefined);
+  }
+  function queueMetrics(batch:MetricBatch,healthReport=false){
+    if(!batch.count)return;
+    // Array sizes plus the envelope conservatively bound the combined wire size.
+    if(pending.size>=8&&healthReport)return;
+    const bytes=Buffer.byteLength(JSON.stringify(batch.metrics)),envelope=Buffer.byteLength(JSON.stringify(metricBody([])));
+    if(batch.count>metricBatchPoints||bytes+envelope>metricBatchBytes){
+      if(!healthReport){metricDrops+=batch.count;alert("metric batch too large");}return;
+    }
+    if(pending.size>=8){
+      const pointLimit=metricBufferPoints+(batch.terminal?terminalReservePoints:0);
+      const byteLimit=metricBufferBytes+(batch.terminal?terminalReserveBytes:0);
+      const tail=metricBacklog.at(-1);
+      const merge=tail&&tail.authorized===batch.authorized&&!!tail.terminal===!!batch.terminal&&
+        tail.count+batch.count<=metricBatchPoints&&tail.bytes+bytes<=metricBatchBytes;
+      const added=bytes+(merge?0:envelope);
+      if(metricBacklogPoints+batch.count>pointLimit||metricBacklogBytes+added>byteLimit){
+        metricDrops+=batch.count;alert("metric buffer full");return;
+      }
+      const group=merge?tail:{...batch,metrics:[],count:0,bytes:envelope,series:new Map<string,MetricSeries>()};
+      // Keep each point and its own attributes/time; never merge different metric descriptors.
+      for(const metric of batch.metrics){
+        const key=`${metric.name}/${metric.unit}/${"gauge" in metric?"gauge":"delta-monotonic-sum"}`;
+        const existing=group.series.get(key);
+        if(!existing){group.series.set(key,metric);group.metrics.push(metric);}
+        else if("gauge" in existing&&"gauge" in metric)existing.gauge.dataPoints.push(...metric.gauge.dataPoints);
+        else if("sum" in existing&&"sum" in metric)existing.sum.dataPoints.push(...metric.sum.dataPoints);
+      }
+      group.count+=batch.count;group.bytes+=bytes;
+      if(!merge)metricBacklog.push(group);
+      metricBacklogPoints+=batch.count;metricBacklogBytes+=added;return;
+    }
+    sendMetrics(batch,healthReport);
+  }
+  function sendMetrics(batch:MetricBatch,healthReport=false){
+    if(batch.authorized&&!batch.authorized()){metricDrops+=batch.count;return;}
+    const task=post("metrics",metricBody(batch.metrics),batch.count,healthReport).then(ok=>{
+      points+=ok.accepted;
+      if(!healthReport)metricDrops+=ok.rejected;
+    }).finally(()=>{
+      pending.delete(task);
+      while(metricBacklog.length&&pending.size<8){
+        const next=metricBacklog.shift()!;
+        metricBacklogPoints-=next.count;metricBacklogBytes-=next.bytes;sendMetrics(next);
+      }
+    });
+    pending.add(task);
+  }
+
+  async function send(){
+    while(queue.length){
+      const rows:string[]=[];let size=0;
+      while(queue.length&&rows.length<32&&size+queue[0].bytes<=768000){
+        const item=queue.shift()!;queued-=item.bytes;size+=item.bytes;rows.push(item.wire);
+      }
+      const body=traceBody(rows.map(row=>JSON.parse(row)));
+      const ok=await post("traces",body,rows.length);
+      dropped+=ok.rejected;accepted+=ok.accepted;
+    }
+  }
+  async function flush(){
+    while(queue.length||flight){
+      if(!flight)flight=send().finally(()=>{flight=undefined;});
+      await flight;
+    }
+  }
+  let maintenanceAt=0,reportedDropped=0,reportedUnconfirmed=0;
+  const usageMaintenance:UsageMaintenance={};
+  function maintain(force=false){
+    if(!cfg.settingsFile||(!force&&Date.now()-maintenanceAt<60000))return;
+    maintenanceAt=Date.now();
+    if(force)usageMaintenance.last=undefined;
+    try{localUsage(cfg,undefined,false,usageMaintenance);usageState="ready";}
+    catch(e){usageMaintenance.last=undefined;usageState=e instanceof UsageBusy?"busy":"unavailable";}
+  }
+  const timer=setInterval(()=>{
+    if(!active())return;
+    void flush();maintain();
+    const lost=dropped+metricDrops,unconfirmed=uncertain.traces+uncertain.metrics;
+    if(pending.size<8&&(lost!==reportedDropped||unconfirmed!==reportedUnconfirmed)){
+      reportedDropped=lost;reportedUnconfirmed=unconfirmed;
+      recordMetrics({"omp.export.dropped":lost,"omp.export.unconfirmed":unconfirmed},now());
+    }
+  },1500);timer.unref?.();
+  function sessionTotals(ctx:ExtensionContext){
+    const result:Record<string,number>={};
+    try{
+      const stats=ctx.sessionManager.getUsageStatistics?.();
+      if(!stats)return result;
+      const metrics={input:"input_tokens",output:"output_tokens",cacheRead:"cache_read_tokens",cacheWrite:"cache_write_tokens",
+        totalTokens:"total_tokens",cost:"cost_usd",subagentCost:"subagent_cost_usd",premiumRequests:"premium_requests",
+        orchestrationInput:"orchestration_input_tokens",orchestrationOutput:"orchestration_output_tokens",
+        orchestrationCacheRead:"orchestration_cache_read_tokens",aiuNano:"aiu_nano",aiuUnknownCalls:"aiu_unknown_calls"};
+      for(const key of Object.keys(metrics) as (keyof typeof metrics)[]){
+        const v=num(stats[key]);if(v!==undefined)result["omp.session."+metrics[key]]=v;
+      }
+    }catch{warnings++;}
+    return result;
+  }
+  async function contextInfo(ctx:ExtensionContext){
+    try{
+      const summary=ctx.getContextUsage?.(), detail=await ctx.getContextBreakdown?.();
+      const gauges={"omp.context.window_tokens":num(detail?.contextWindow)??num(summary?.contextWindow),
+        "omp.context.free_tokens":num(detail?.freeTokens),"omp.context.used_tokens":num(detail?.usedTokens)??num(summary?.tokens),
+        "omp.context.compact_threshold_tokens":num(detail?.thresholdTokens),"omp.context.compact_buffer_tokens":num(detail?.autoCompactBufferTokens)};
+      const categories=new Map<string,number>();
+      for(const v of detail?.categories??[]){
+        if(categories.size===6)break;
+        const tokens=num(v.tokens);
+        if(tokens!==undefined&&["systemPrompt","systemContext","systemTools","instructionFiles","skills","messages"].includes(v.id)&&!categories.has(v.id))categories.set(v.id,tokens);
+      }
+      return {gauges,categories};
+    }catch{warnings++;return;}
+  }
+  async function sampleContext(ctx:ExtensionContext,traceId:string){
+    const epoch=sessionEpoch,mark=cancellation,info=await contextInfo(ctx);
+    const authorized=()=>epoch===sessionEpoch&&mark===cancellation&&allowed(ctx,cfg);
+    if(!info||!active()||!authorized())return;
+    const time=now(),attributes=metricAttributes({},traceId);
+    const gauges=metricSeries(info.gauges,attributes,time,time);
+    const dataPoints=Array.from(info.categories,([category,value])=>({asDouble:value,timeUnixNano:time,
+      attributes:[...attributes,{key:"omp.context.category",value:{stringValue:category}}]}));
+    const metrics=gauges;
+    const count=gauges.length+dataPoints.length;
+    if(dataPoints.length)metrics.push({name:"omp.context.category_tokens",unit:"{token}",gauge:{dataPoints}});
+    queueMetrics({metrics,count,authorized});
+  }
+  function stop(why:string){
+    generation++;enabled=false;token="";reasonOff=why;
+    discard();indicator();
+  }
+  async function enable(ctx:ExtensionContext){
+    notifyUI=ctx.ui;
+    if(active()||paused||closed)return;
+    const why=denial(cfg);
+    if(why||!current()||!allowed(ctx,cfg)){
+      reasonOff=why??"invalid OMP context or TLS settings";indicator();return;
+    }
+    const rev=++generation;
+    try{
+      const key=await readKey(cfg);
+      if(rev!==generation||paused)return;
+      if(!/^[0-9a-f]{64}$/.test(key)||!allowed(ctx,cfg))throw Error();
+      const why=denial(cfg);if(why){stop(why);return;}
+      token=key;primary.identify(ctx);enabled=true;reasonOff="";
+      if(!active())return;
+      primary.journal(ctx,true);
+      indicator();maintain(true);
+      if(ctx.hasUI)ctx.ui.notify("OTel "+version+" • full capture active • "+project+" • /otel off to pause","info");
+    }catch{
+      if(rev!==generation)return;
+      stop("check connection and TLS settings");
+      if(ctx.hasUI)ctx.ui.notify("OTel off. "+reasonOff,"warning");
+    }
+  }
+  const outsideRun=["before_agent_start","agent_start","message_end","auto_compaction_start","auto_compaction_end",
+    "credential_disabled","goal_updated",
+    "session_compact","cache_warming_decision","before_subagent_spawn","retry_fallback_applied","retry_fallback_succeeded"];
+  // Each OMP agent has its own mutable turn, request and tool state. Only the bounded
+  // transport, credential and stop controls are shared across interleaved event streams.
+  function makeStream():AgentStream{
+  let runCount=0,attempt=1,retrySettled=false,terminal:StopLabel|undefined;
+  const recent:string[]=[];
+  const blank=()=>({responses:0,input:0,output:0,cacheRead:0,cacheWrite:0,tokens:0,usd:0,missingUsage:0,missingCost:0});
+  const usage=blank();
+  let sessionMetric=false;
+  let parentRef:string|undefined,sessionFile:string|undefined;
+  const links:string[]=[];
+  const journalSeen=new Set<string>();
+  const approvals=new Map<string,number>();
+  let spotlightSession:Record<string,unknown>|undefined;
+  let journalOffset=0,journalTail:string|undefined,journalReady=false;
+  let sid:string|undefined,agentId:string|undefined,parentAgentId:string|undefined,entryId:string|undefined;
+  let agentName:string|undefined,agentKind:string|undefined,agentDepth:number|undefined;
+  let run:Span|undefined,turn:Span|undefined,llm:Span|undefined,compact:Span|undefined,retry:Span|undefined;
+  let prompt="",system="",fallbackApplied=false;
+  let requestedModel:string|undefined,requestId:string|undefined,httpStatus:number|undefined,lastRequest:UsageEvent|undefined;
+  const toolParents=new Map<string,string>(),tools=new Map<string,{span:Span;name:unknown}>();
+  function clearRequest(){requestedModel=requestId=undefined;httpStatus=undefined;}
+  function readEntry(ctx:ExtensionContext){
+    try{return hostId(ctx.sessionManager?.getLeafId?.());}catch{return;}
+  }
+  function identify(ctx:ExtensionContext){
+    try{sid=hostId(ctx.sessionManager?.getSessionId?.());}catch{sid=undefined;}
+    entryId=readEntry(ctx);
+    agentId=hostId(ctx.agent?.id);parentAgentId=hostId(ctx.agent?.parentId);
+    agentKind=label(ctx.agent?.kind);agentName=hostId(ctx.agent?.name);agentDepth=num(ctx.agent?.depth);
+    try{
+      parentRef=ctx.sessionManager?.getHeader?.()?.parentSession;
+      sessionFile=ctx.sessionManager?.getSessionFile?.();
+    }catch{parentRef=sessionFile=undefined;}
+  }
+  function start(name:string,kind:string,parent?:Span,client=false,event?:object){
+    return newSpan({sid,entryId,agentId,agentName,agentKind,parentAgentId,agentDepth},name,kind,parent,client,event);
+  }
+  function unlinkParent(){
+    for(const key of links)if(activeParents.get(key)===run)activeParents.delete(key);
+    links.length=0;
+  }
+  function saveUsage(row:UsageEvent){
+    if(!cfg.settingsFile)return;
+    try{
+      const {write}=localUsage(cfg,row);
+      if(write==="saturated")reportUsageLoss(true);
+      else if(write==="deferred"){usageDeferred++;usageState="busy";}
+      else usageState=write==="cleanup failed"?"maintenance incomplete":"ready";
+    }catch{reportUsageLoss(false);}
+  }
+  // Ranking costs and runtime events are not model usage and never enter the ledger.
+  function observeEntry(kind:string,raw:Record<string,unknown>){
+    const d=objectFields(raw.data),at=isoTime(raw.timestamp),started=Number.isFinite(at)?String(BigInt(at)*1000000n):now(),trace=run?.traceId;
+    const emit=(values:Record<string,number|undefined>,dims:Attr)=>recordMetrics(values,started,dims,trace);
+    if(kind==="spotlight:shape"){
+      const r=objectFields(d.spotlight),calls=num(r.calls)??0,failures=num(r.failures)??0;
+      if(!calls&&!failures)return;
+      const dims={"gen_ai.tool.name":label(d.tool)??"unknown","omp.spotlight.use":"shape"};
+      emit({"omp.spotlight.rank.calls":calls,"omp.spotlight.rank.tokens":num(r.tokens),
+        "omp.spotlight.rank.cost_usd":num(r.costUsd),"omp.spotlight.rank.duration_ms":num(r.ms)},dims);
+      let reported=false;
+      for(const [cause,value] of Object.entries(objectFields(r.failureCauses)).slice(0,8)){
+        const count=num(value);
+        if(!count)continue;
+        emit({"omp.spotlight.rank.failures":count},{...dims,"omp.spotlight.failure_cause":label(cause)??"other"});
+        reported=true;
+      }
+      if(!reported&&failures)emit({"omp.spotlight.rank.failures":failures},{...dims,"omp.spotlight.failure_cause":"unknown"});
+    }else if(kind==="spotlight:find"){
+      const dims={"gen_ai.tool.name":"find","omp.spotlight.use":"find"};
+      emit({"omp.spotlight.rank.calls":1,"omp.spotlight.rank.tokens":num(d.spotlightTokens),
+        "omp.spotlight.rank.cost_usd":num(d.spotlightCostUsd),"omp.spotlight.rank.duration_ms":num(d.spotlightMs)},dims);
+      if(d.ranker==="judge")emit({"omp.spotlight.rank.failures":1},{...dims,"omp.spotlight.failure_cause":"judge_fallback"});
+    }else if(kind==="tool_approval_requested"){
+      const requested=isoTime(d.requestedAt);
+      if(approvals.size<256&&typeof d.toolCallId==="string"&&Number.isFinite(requested))approvals.set(d.toolCallId,requested);
+    }else if(kind==="tool_approval_resolved"){
+      const requested=typeof d.toolCallId==="string"?approvals.get(d.toolCallId):undefined;
+      if(typeof d.toolCallId==="string")approvals.delete(d.toolCallId);
+      const wait=requested===undefined?undefined:num(isoTime(d.resolvedAt)-requested);
+      emit({"omp.tool.approvals":1,"omp.tool.approval.wait_ms":wait},{"gen_ai.tool.name":label(d.toolName)??"unknown",
+        "omp.approval.outcome":d.approved===true?"approved":"denied"});
+    }else if(kind==="model_change"){
+      emit({"omp.model.changes":1},{"omp.model.role":label(raw.role)??"default",
+        "omp.model.change.trigger":label(objectFields(raw.fallback).trigger)??"none"});
+    }else if(kind==="thinking_level_change"){
+      emit({"omp.thinking.changes":1},{"omp.thinking.level":label(raw.thinkingLevel)??"off"});
+    }
+  }
+  // Start at the current end on activation, and never charge a replayed or discarded turn.
+  function journal(ctx:ExtensionContext,baseline=false){
+    const manager=ctx.sessionManager;
+    if(!manager?.getEntries||!active())return;
+    try{
+      if(sid&&manager.getSessionId()!==sid)return;
+      const entries=manager.getEntries();
+      if(journalOffset>entries.length||entries[journalOffset-1]?.id!==journalTail){
+        journalOffset=0;spotlightSession=undefined;
+      }
+      // Activation restores configuration without rewinding the event cursor or replaying usage.
+      if(baseline){
+        spotlightSession=undefined;
+        for(let i=entries.length-1;i>=0;i--){
+          const raw=objectFields(entries[i]);
+          if(raw.type!=="custom"||raw.customType!=="spotlight:session")continue;
+          spotlightSession=objectFields(raw.data);break;
+        }
+      }
+      for(;journalOffset<entries.length;journalOffset++){
+        const item=entries[journalOffset],raw=objectFields(item);
+        const kind=raw.type==="custom"?raw.customType:raw.type;
+        if(kind==="spotlight:session"){if(!baseline)spotlightSession=objectFields(raw.data);continue;}
+        if(typeof kind!=="string"||!Object.hasOwn(journalKinds,kind)||journalSeen.has(item.id))continue;
+        journalSeen.add(item.id);
+        if(baseline||!journalReady)continue;
+        if(item.type!=="model_usage"){observeEntry(kind,raw);continue;}
+        if(item.purpose==="discarded-turn")continue;
+        const id=hostId(item.id),purpose=label(item.purpose)??"other";
+        if(!id)continue;
+        const s=start("llm.auxiliary","LLM",run,true);
+        const model=label(item.model)??"unknown",provider=label(item.provider)??"unknown",stop=item.stopReason;
+        const u=item.usage.tokensMissing?undefined:item.usage;
+        const status=stop==="error"||stop==="aborted"?stop:"ok";
+        const durationMs=num(item.duration),ttftMs=num(item.ttft),usd=num(u?.cost?.total);
+        const ended=isoTime(item.timestamp);
+        if(Number.isFinite(ended)){
+          s.endTimeUnixNano=String(BigInt(ended)*1000000n);
+          s.startTimeUnixNano=String(BigInt(ended)*1000000n-BigInt(Math.round((durationMs??0)*1e6)));
+        }
+        const input=num(u?.input),output=num(u?.output),cacheRead=num(u?.cacheRead),cacheWrite=num(u?.cacheWrite);
+        const tokens=num(u?.totalTokens),reasoningTokens=num(u?.reasoningTokens);
+        const dims={"omp.usage.purpose":purpose,"gen_ai.provider.name":provider,"gen_ai.request.model":model};
+        const a:Attr={...dims,"omp.entry.id":id,"gen_ai.operation.name":"chat","omp.stop_reason":stop,
+          ...attributesForIds({"omp.entry.parent_id":hostId(item.parentId),"omp.model.role":label(item.role),"omp.api":label(item.api)})};
+        if(input!==undefined)a["gen_ai.usage.input_tokens"]=input+(cacheRead??0)+(cacheWrite??0);
+        if(output!==undefined)a["gen_ai.usage.output_tokens"]=output;
+        if(tokens!==undefined)a["llm.token_count.total"]=tokens;
+        if(usd!==undefined)a["omp.cost.usd"]=usd;
+        if(ttftMs!==undefined)a["gen_ai.response.time_to_first_chunk"]=ttftMs/1000;
+        if(durationMs!==undefined)a["omp.llm.duration_ms"]=durationMs;
+        if(item.cacheRefresh)a["omp.cache.refresh_hit"]=item.cacheRefresh.hit;
+        if(item.judgment){
+          a["omp.judgment.answers"]=Object.keys(item.judgment.answers).length;
+          a["omp.judgment.cached"]=item.judgment.cached??0;
+        }
+        addText(s,"input.value",item.completion?.prompt);addText(s,"output.value",item.completion?.reply);addText(s,"omp.error",item.errorMessage);
+        saveUsage({id,purpose,time:item.timestamp,entryId:id,session:sid,agentId,parentAgentId,trace:s.traceId,spanId:s.spanId,
+          provider,model,project,status,stopReason:stop,durationMs,ttftMs,input,output,cacheRead,cacheWrite,tokens,reasoningTokens,usd});
+        recordMetrics({"omp.auxiliary.calls":1,"omp.auxiliary.cost_usd":usd,"omp.auxiliary.tokens":tokens,
+          "omp.auxiliary.duration_ms":durationMs,"omp.auxiliary.ttft_ms":ttftMs},s.startTimeUnixNano,dims,s.traceId);
+        finish(s,a,status!=="ok");
+      }
+      journalTail=entries.at(-1)?.id;journalReady=true;
+    }catch{warnings++;alert("auxiliary usage unavailable");}
+  }
+  function close(status:CaptureStatus|"unknown", incomplete=false){
+    for(const {span} of tools.values())finish(span,{"omp.incomplete":true},true);
+    for(const s of [llm,turn,compact,retry])finish(s,{"omp.incomplete":true},true);
+    tools.clear();llm=turn=compact=retry=undefined;
+    if(run){
+      const failed=status==="error"||status==="aborted";
+      recordMetrics({"omp.runs":1,"omp.runs.failed":failed?1:undefined,"omp.sessions":sessionMetric?undefined:1},run.startTimeUnixNano,{},run.traceId,true);
+      sessionMetric=true;
+      if(status==="unknown")run.status={code:0};
+      finish(run,{"gen_ai.operation.name":"invoke_agent","omp.incomplete":incomplete,"omp.run.status":status,
+        ...(terminal?{"omp.stop_reason":terminal}:{})},failed);
+    }
+    unlinkParent();run=undefined;terminal=undefined;attempt=1;retrySettled=false;fallbackApplied=false;
+    clearRequest();toolParents.clear();
+  }
+  function discardStream(){
+    spotlightSession=undefined;approvals.clear();
+    unlinkParent();tools.clear();toolParents.clear();run=turn=llm=compact=retry=undefined;prompt=system="";
+    attempt=1;retrySettled=false;terminal=undefined;clearRequest();lastRequest=undefined;fallbackApplied=false;
+  }
+  const handlers:Record<string,Observation>=Object.create(null);
+  function listen<K extends ExtensionEvent["type"]>(name:K,fn:(e:Extract<ExtensionEvent,{type:K}>,ctx:ExtensionContext)=>void){
+    handlers[name]=(e,ctx)=>{
+      if(!run&&!outsideRun.includes(name))return;
+      if(!run&&name==="message_end"&&!("message" in e&&e.message?.role==="user"))return;
+      entryId=readEntry(ctx);
+      // OMP dispatches the registered event variant; the table erases the per-name overload.
+      fn(e as Extract<ExtensionEvent,{type:K}>,ctx);
+    };
+  }
+  listen("credential_disabled",e=>{
+    recordMetrics({"omp.credentials.disabled":1},now(),attributesForIds({"gen_ai.provider.name":label(objectFields(e).provider)}),run?.traceId);
+  });
+  listen("ttsr_triggered",e=>{
+    const rules=objectFields(e).rules;
+    if(!Array.isArray(rules))return;
+    for(const rule of rules.slice(0,8))recordMetrics({"omp.ttsr.triggered":1},now(),
+      {"omp.ttsr.rule":label(objectFields(rule).name)??"other"},run?.traceId);
+  });
+  listen("todo_reminder",()=>recordMetrics({"omp.todo.reminders":1},now(),{},run?.traceId));
+  listen("goal_updated",()=>recordMetrics({"omp.goal.updates":1},now(),{},run?.traceId));
+  listen("tool_call",e=>{
+    const call=toolId(e.toolCallId),parent=toolId(e.parentToolCallId);
+    if(call&&parent&&toolParents.size<256)toolParents.set(call,parent);
+  });
+  listen("before_agent_start",e=>{
+    prompt=readText(e.prompt);system=readText(e.systemPrompt);
+  });
+  listen("agent_start",(e,ctx)=>{
+    if(run)return; // Automatic continuations can emit another start.
+    const parent=parentAgentId&&parentAgentId===primary.agentId?primary.run:
+      parentAgentId&&parentRef?activeParents.get(JSON.stringify([instance,project,parentRef,parentAgentId])):undefined;
+    run=start("agent.run","AGENT",parent,false,e);
+    if(agentId)for(const ref of [sid,sessionFile])if(ref){
+      const key=JSON.stringify([instance,project,ref,agentId]);
+      links.push(key);activeParents.set(key,run);
+    }
+    if(agentKind!=="sub")lastTrace=run.traceId;
+    recent.push(run.traceId);if(recent.length>10)recent.shift();
+    fields.get(run)!["omp.run.index"]=++runCount;
+    addText(run,"input.value",prompt);addText(run,"omp.system_prompt",system);addText(run,"omp.cwd",ctx?.cwd);prompt=system="";
+  });
+  listen("before_provider_request",(e,ctx)=>{
+    const p=objectFields(e.payload);
+    clearRequest();requestedModel=label(ctx.model?.id)??label(p.model);
+    if(fields.get(run!)?.["omp.system_prompt"])return;
+    const m=Array.isArray(p.messages)?p.messages.find(x=>x?.role==="system"):undefined;
+    addText(run,"omp.system_prompt",readText(p?.system)||readText(p?.instructions)||readText(m));
+  });
+  listen("after_provider_response",e=>{
+    if(Number.isInteger(e.status)&&e.status>=100&&e.status<=599)httpStatus=e.status;
+    requestId=hostId(e.requestId)??requestId;
+  });
+  listen("turn_start",e=>{
+    finish(turn,{"omp.incomplete":true},true);turn=start("agent.turn","CHAIN",run,false,e);
+    if(num(e.turnIndex)!==undefined)fields.get(turn)!["omp.turn.index"]=e.turnIndex;
+    if(num(e.timestamp)!==undefined)fields.get(turn)!["omp.turn.timestamp"]=e.timestamp;
+  });
+  listen("message_start",e=>{
+    if(e.message.role==="assistant"){
+      finish(llm,{"omp.incomplete":true},true);llm=start("llm.chat","LLM",turn||run,true,e);
+    }
+  });
+  listen("message_end",(e,ctx)=>{
+    const m=e.message;
+    if(m.role==="user"){
+      const text=readText(m.content);
+      if(run&&!fields.get(run)?.["input.value"])addText(run,"input.value",text);
+      else if(!run)prompt=text;
+      else if(fields.get(run)?.["input.value"]!==text.slice(0,cfg.caps.input)){
+        const user=start("user.message","CHAIN",turn||run);addText(user,"input.value",text);finish(user);
+      }
+      return;
+    }
+    if(m.role!=="assistant")return;
+    const s=llm||start("llm.chat","LLM",turn||run,true,e),a:Attr={"gen_ai.operation.name":"chat"};
+    if(entryId)a["omp.entry.id"]=entryId;
+    // OMP explicitly flags both tokens and its calculated cost as unknown in this case.
+    const u=m.usage?.tokensMissing?undefined:m.usage, price=u?.cost;
+    if(m.usage?.tokensMissing)a["omp.tokens_missing"]=true;
+    const i=num(u?.input),o=num(u?.output),r=num(u?.cacheRead),w=num(u?.cacheWrite),cost=num(price?.total);
+    if(i!==undefined){a["omp.input.uncached_tokens"]=i;a["llm.token_count.prompt"]=a["gen_ai.usage.input_tokens"]=i+(r||0)+(w||0);}
+    if(o!==undefined)a["llm.token_count.completion"]=a["gen_ai.usage.output_tokens"]=o;
+    const total=num(u?.totalTokens)??(i!==undefined&&o!==undefined?i+(r||0)+(w||0)+o:undefined);
+    if(total!==undefined)a["llm.token_count.total"]=a["omp.gen_ai.usage.total_tokens"]=total;
+    const reasoningTokens=num(u?.reasoningTokens);
+    if(reasoningTokens!==undefined)a["llm.token_count.completion_details.reasoning"]=a["gen_ai.usage.reasoning.output_tokens"]=reasoningTokens;
+    for(const key of ["input","output","cacheRead"] as const){
+      const count=num(u?.orchestration?.[key]);
+      if(count!==undefined)a["omp.orchestration."+key]=count;
+    }
+    if(r!==undefined)a["llm.token_count.prompt_details.cache_read"]=a["gen_ai.usage.cache_read.input_tokens"]=r;
+    if(w!==undefined)a["llm.token_count.prompt_details.cache_write"]=a["gen_ai.usage.cache_creation.input_tokens"]=w;
+    if(cost!==undefined)a["omp.cost.usd"]=cost;
+    const model=label(m.model),provider=label(m.provider),req=hostId(m.requestId)??requestId;
+    const responseId=hostId(m.responseId),upstreamModel=label(m.upstreamModel),upstreamProvider=label(m.upstreamProvider);
+    const serviceTier=label(m.serviceTier),promptVersion=cfg.config?.promptVersion;
+    const requested=requestedModel??label(ctx?.model?.id)??model;
+    // As in OMP, a promoted fallback model wins over a signature naming the original request.
+    const served=model&&requested!==model?model:upstreamModel??model;
+    Object.assign(a,attributesForIds({"omp.prompt.version":promptVersion,"llm.model_name":model,
+      "gen_ai.request.model":requested,"gen_ai.response.model":served,"gen_ai.response.request_id":req,
+      "gen_ai.response.id":responseId,"gen_ai.response.service_tier":serviceTier,"omp.upstream.model":upstreamModel,
+      "omp.gen_ai.response.upstream_provider":upstreamProvider,"omp.retry.recovery":label(m.retryRecovery?.status),
+      "omp.api":label(m.api)}));
+    if(provider)a["llm.provider"]=a["gen_ai.provider.name"]=a["gen_ai.system"]=provider;
+    const stop=stopLabel(m.stopReason)?m.stopReason:undefined;
+    terminal=stop;
+    if(stop)a["omp.stop_reason"]=stop;
+    const status=num(m.errorStatus)??httpStatus;
+    if(status!==undefined)a["http.response.status_code"]=status;
+    const errorId=num(m.errorId);
+    if(errorId!==undefined)a["omp.error.id"]=errorId;
+    if(fallbackApplied)a["omp.fallback.applied"]=true;
+    a["omp.request.attempt"]=attempt;
+    const ttftMs=num(m.ttft),longestSilenceMs=num(m.longestSilenceMs);
+    if(ttftMs!==undefined)a["gen_ai.response.time_to_first_chunk"]=ttftMs/1000;
+    if(longestSilenceMs!==undefined)a["omp.stream.longest_silence_ms"]=longestSilenceMs;
+    const completedAt=num(m.completedAt);
+    if(completedAt!==undefined)a["omp.response.completed_at"]=completedAt;
+    const retries=Array.isArray(m.providerRetries)?m.providerRetries:undefined;
+    const providerRetries=retries?.length;
+    let retryDelayMs:number|undefined;
+    if(retries){
+      a["omp.provider.retries"]=retries.length;
+      let delay=0,known=true;
+      for(const item of retries){
+        const ms=num(item?.delayMs);if(ms===undefined)known=false;else delay+=ms;
+      }
+      if(known&&retries.length)retryDelayMs=a["omp.retry.delay_ms"]=delay;
+      for(let j=0;j<Math.min(retries.length,16);j++){
+        const retry=retries[j];
+        for(const key of ["status","attempt","delayMs","at"] as const){
+          const value=num(retry?.[key]);
+          if(value!==undefined)a[`omp.retry.${j}.${key}`]=value;
+        }
+      }
+    }
+    const result:CaptureStatus=stop==="error"||stop==="aborted"?stop:"ok";
+    const durationMs=num(m.duration)??Math.max(0,Date.now()-Number(BigInt(s.startTimeUnixNano)/1000000n));
+    let contextTokens=num(objectFields(m.usage).contextTokens);
+    try{contextTokens??=num(ctx?.getContextUsage?.()?.tokens);}catch{}
+    if(contextTokens!==undefined)a["omp.context.tokens"]=contextTokens;
+    const out=readText(m.content);addText(s,"output.value",out);addText(run,"output.value",out);
+    a["omp.llm.duration_ms"]=durationMs;
+    const rate=o!==undefined&&durationMs>0?o*1000/durationMs:undefined;
+    if(rate!==undefined)a["omp.llm.tokens_per_second"]=rate;
+    addText(s,"omp.error",m.errorMessage);
+    usage.responses++;
+    usage.input+=i??0;usage.output+=o??0;usage.cacheRead+=r??0;usage.cacheWrite+=w??0;
+    usage.tokens+=total??0;usage.usd+=cost??0;
+    if(total===undefined)usage.missingUsage++;
+    if(cost===undefined)usage.missingCost++;
+    const series:Record<string,number|undefined>={
+      "omp.llm.responses":1,"omp.tokens.input_uncached":i,"omp.tokens.output":o,
+      "omp.tokens.cache_read":r,"omp.tokens.cache_write":w,"omp.tokens.total":total,
+      "omp.cost.estimated_usd":cost,"omp.tokens.missing":total===undefined?1:undefined,"omp.cost.missing":cost===undefined?1:undefined,
+      "omp.llm.duration_ms":durationMs,"omp.context.tokens":contextTokens,"omp.llm.tokens_per_second":rate,
+      "omp.llm.ttft_ms":ttftMs,"omp.stream.longest_silence_ms":longestSilenceMs,"omp.tokens.reasoning":reasoningTokens,
+      "omp.provider.retries":providerRetries,"omp.retry.delay_ms":retryDelayMs,
+      "omp.tokens.orchestration_input":num(u?.orchestration?.input),"omp.tokens.orchestration_output":num(u?.orchestration?.output),
+      "omp.tokens.orchestration_cache_read":num(u?.orchestration?.cacheRead)
+    };
+    // These server meters are independent of the token-price estimate, even with no token frame.
+    const metering={"omp.billing.aiu_nano":num(m.usage?.aiu?.nano),"omp.billing.aiu_missing":m.usage?.aiuMissing?1:undefined,
+      "omp.billing.premium_requests":num(m.usage?.premiumRequests),"omp.billing.credits":num(m.usage?.credits?.cost),
+      "omp.billing.credits_committed":num(m.usage?.credits?.committedCost),"omp.billing.acu":num(m.usage?.credits?.acuCost),
+      "omp.server.web_search":num(u?.server?.webSearch),"omp.server.web_fetch":num(u?.server?.webFetch),
+      "omp.tokens.cache_write_5m":num(u?.cttl?.ephemeral5m),"omp.tokens.cache_write_1h":num(u?.cttl?.ephemeral1h)};
+    for(const [key,value] of Object.entries(metering))if(value!==undefined)a[key]=series[key]=value;
+    // The reported total is authoritative. Components are optional and never added to it.
+    for(const [field,name] of [["input","input_uncached"],["output","output"],["cacheRead","cache_read"],["cacheWrite","cache_write"]] as const){
+      const value=num(price?.[field]);
+      if(value===undefined)continue;
+      a["omp.cost."+name+"_usd"]=value;
+      series["omp.cost."+name+"_usd"]=value;
+    }
+    if(!active()||!fields.has(s))return;
+    lastRequest={id:responseId??req??`${s.traceId}:${s.spanId}`,time:new Date().toISOString(),session:sid,trace:s.traceId,spanId:s.spanId,
+      agentId,parentAgentId,entryId,project,provider:provider??"unknown",model:model??"unknown",requestedModel:requested,
+      upstreamProvider,upstreamModel,serviceTier,responseId,requestId:req,promptVersion,attempt,stopReason:stop,status:result,
+      fallback:fallbackApplied||undefined,ttftMs,longestSilenceMs,durationMs,providerRetries,retryDelayMs,reasoningTokens,contextTokens,
+      input:i,output:o,cacheRead:r,cacheWrite:w,tokens:total,usd:cost};
+    saveUsage(lastRequest);
+    recordMetrics(series,s.startTimeUnixNano,{
+      "gen_ai.provider.name":provider??"unknown","gen_ai.request.model":requested??"unknown","omp.response.status":stop?result:"unknown",
+      ...attributesForIds({"omp.upstream.provider":upstreamProvider,"omp.upstream.model":upstreamModel,"omp.service_tier":serviceTier})
+    },s.traceId);
+    finish(s,a,result!=="ok");llm=undefined;clearRequest();fallbackApplied=false;
+    if(retrySettled){attempt=1;retrySettled=false;}
+  });
+  listen("tool_execution_start",e=>{
+    if(tools.size>=256){dropped++;alert("too many tools");return;}
+    const data=e.args,name=e.toolName,s=start("tool.execute","TOOL",turn||run,false,e);
+    const call=toolId(e.toolCallId);
+    Object.assign(fields.get(s)!,attributesForIds({"gen_ai.tool.call.id":call,
+      "omp.tool.parent_call_id":call&&toolParents.get(call)}));
+    args(s,data);tools.set(e.toolCallId,{span:s,name});
+  });
+  listen("tool_execution_end",e=>{
+    const entry=tools.get(e.toolCallId);if(!entry)return;
+    tools.delete(e.toolCallId);toolParents.delete(e.toolCallId);
+    const {span:s}=entry,name=label(e.toolName??entry.name)||"unknown";
+    const result=objectFields(e.result);
+    const shaped=spotlightResult(objectFields(objectFields(result.details).spotlight));
+    if(shaped){
+      Object.assign(fields.get(s)!,shaped.span);
+      recordMetrics(shaped.metrics,s.startTimeUnixNano,{"gen_ai.tool.name":name,...shaped.dims},s.traceId);
+    }
+    addText(s,"output.value",readText(e.result)||readText(result.output)||readText(objectFields(result.error).message));
+    const failed=!!(e.isError||result.isError);
+    const duration=Math.max(0,Date.now()-Number(BigInt(s.startTimeUnixNano)/1000000n));
+    recordMetrics({"omp.tools":1,"omp.tools.failed":failed?1:undefined,"omp.tool.duration_ms":duration},
+      s.startTimeUnixNano,{"gen_ai.tool.name":name},s.traceId);
+    finish(s,{"tool.name":name,"gen_ai.operation.name":"execute_tool","gen_ai.tool.name":name,"omp.tool.duration_ms":duration},failed);
+  });
+  listen("turn_end",()=>{finish(turn);turn=undefined;});
+  listen("auto_compaction_start",e=>{
+    compact=start("agent.compact","CHAIN",run);
+    Object.assign(fields.get(compact)!,attributesForIds({"omp.compaction.reason":label(e.reason),"omp.compaction.action":label(e.action)}));
+  });
+  listen("session_compact",e=>{
+    const c=compact??start("agent.compact","CHAIN",run),entry=e.compactionEntry;
+    const a=fields.get(c)!;
+    Object.assign(a,attributesForIds({"omp.entry.id":hostId(entry?.id),"omp.compaction.first_kept_id":hostId(entry?.firstKeptEntryId)}));
+    if(num(entry?.tokensBefore)!==undefined)a["omp.compaction.tokens_before"]=entry.tokensBefore;
+    addText(c,"output.value",entry?.summary);
+    if(!compact){recordMetrics({"omp.compactions":1},c.startTimeUnixNano,{},c.traceId);finish(c);}
+  });
+  listen("auto_compaction_end",e=>{
+    const failed=!!(e.aborted||e.errorMessage);
+    if(!e.skipped)recordMetrics({"omp.compactions":1},compact?.startTimeUnixNano??now(),{},compact?.traceId);
+    addText(compact,"omp.error",e.errorMessage);
+    finish(compact,{"omp.compaction.retry":!!e.willRetry,"omp.compaction.skipped":!!e.skipped},failed);compact=undefined;
+  });
+  listen("auto_retry_start",e=>{
+    finish(retry,{"omp.retry.recovered":false},true);
+    if(Number.isSafeInteger(e.attempt)&&e.attempt>=1)attempt=e.attempt+1;
+    retrySettled=false;
+    retry=start("agent.retry","CHAIN",run);
+    for(const k of ["attempt","maxAttempts","errorId","delayMs"] as const){
+      const value=num(e[k]);if(value!==undefined)fields.get(retry)!["omp.retry."+k]=value;
+    }
+    recordMetrics({"omp.retries":1,"omp.auto_retry.delay_ms":num(e.delayMs)},retry.startTimeUnixNano,{},retry.traceId);
+  });
+  listen("auto_retry_end",e=>{
+    finish(retry,{"omp.retry.recovered":e.success===true},e.success!==true);retry=undefined;
+    // A recovery notification is advisory; the next terminal assistant message wins.
+    if(e.success===true){
+      // OMP can report recovery before delivering message_end for the successful attempt.
+      if(terminal==="error"||terminal==="aborted"){terminal=undefined;retrySettled=true;}
+      else attempt=1;
+    }else if(terminal===undefined)terminal="error";
+  });
+  listen("retry_fallback_applied",e=>{
+    fallbackApplied=true;
+    const s=start("agent.fallback","CHAIN",retry||run);
+    finish(s,attributesForIds({"omp.fallback.from":label(e.from),"omp.fallback.to":label(e.to),"omp.fallback.role":label(e.role)}));
+    recordMetrics({"omp.fallbacks.applied":1},s.startTimeUnixNano,{},s.traceId);
+  });
+  listen("retry_fallback_succeeded",e=>{
+    const s=start("agent.fallback.succeeded","CHAIN",run);
+    finish(s,attributesForIds({"omp.fallback.model":label(e.model),"omp.fallback.role":label(e.role)}));
+    recordMetrics({"omp.fallbacks.succeeded":1},s.startTimeUnixNano,{},s.traceId);
+  });
+  listen("cache_warming_decision",e=>{
+    const s=start("cache.decision","CHAIN",run);
+    const dims:Attr={"omp.cache.action":["warm","compact","stop"].includes(e.action)?e.action:"unknown",
+      "omp.cache.method":e.method==="prewarm"||e.method==="replay"?e.method:"none"};
+    const gauges={"omp.cache.warm_cost_usd":num(e.warmCost),"omp.cache.miss_cost_usd":num(e.missCost),
+      "omp.cache.compact_cost_usd":num(e.compactCost),"omp.cache.spent_usd":num(e.spentCost),
+      "omp.cache.continuation_probability":num(e.continuationProbability)};
+    for(const [k,v] of Object.entries(gauges))if(v!==undefined)fields.get(s)![k]=v;
+    finish(s,dims);
+    recordMetrics({"omp.cache.decisions":1,...gauges},s.startTimeUnixNano,dims,s.traceId);
+  });
+  listen("before_subagent_spawn",e=>{
+    const s=start("agent.spawn","AGENT",turn||run);
+    finish(s,attributesForIds({"omp.spawn.agent":label(e.agent),"omp.spawn.kind":label(e.invocationKind),
+      "omp.spawn.role":label(e.modelRole),"omp.spawn.key":hostId(e.spawnKey),"omp.tool.parent_call_id":toolId(e.parentToolCallId)}));
+    recordMetrics({"omp.agents.spawned":1},s.startTimeUnixNano,{},s.traceId);
+  });
+  listen("agent_end",(e,ctx)=>{
+    if(e.willContinue===true)return;
+    const messages=Array.isArray(e.messages)?e.messages:[];
+    let outcome=terminal;
+    for(let i=messages.length-1;i>=0;i--){
+      const last=messages[i];
+      if(last?.role==="user")break; // The host payload can include earlier user/assistant turns.
+      if(last?.role!=="assistant")continue;
+      if((last.stopReason==="error"||last.stopReason==="aborted")&&last.retryRecovery?.status==="recovered")continue;
+      if(stopLabel(last.stopReason))outcome=last.stopReason;
+      break;
+    }
+    terminal=outcome;
+    journal(ctx);
+    const totals=sessionTotals(ctx);
+    if(run){
+      if(spotlightSession){
+        const a=fields.get(run)!,holdout=num(spotlightSession.holdout),scoreFree=num(spotlightSession.scoreFree);
+        Object.assign(a,attributesForIds({"omp.spotlight.model":label(spotlightSession.model),
+          "omp.spotlight.thinking":label(spotlightSession.thinking)}));
+        if(holdout!==undefined)a["omp.spotlight.holdout_share"]=holdout;
+        if(scoreFree!==undefined)a["omp.spotlight.score_free_share"]=scoreFree;
+      }
+      Object.assign(fields.get(run)!,totals);
+      recordMetrics(totals,run.startTimeUnixNano,{},run.traceId,true);
+      void sampleContext(ctx,run.traceId);
+    }
+    close(outcome==="error"||outcome==="aborted"?outcome:outcome==="toolUse"?"aborted":outcome?"ok":"unknown");void flush();
+  });
+  return {handlers,identify,journal,close,discard:discardStream,recent,
+    get agentId(){return agentId;},get agentKind(){return agentKind;},get run(){return run;},
+    get sid(){return sid;},get usage(){return usage;},get runCount(){return runCount;},get lastRequest(){return lastRequest;}};
+  }
+  let primary=makeStream();
+  const children=new Map<string,AgentStream>();
+  function childId(ctx:ExtensionContext){
+    return ctx.agent?.kind==="sub"&&primary.agentKind!=="sub"?hostId(ctx.agent.id):undefined;
+  }
+  function openChild(id:string,ctx:ExtensionContext){
+    if(!active()||!allowed(ctx,cfg))return;
+    if(children.size>=256&&!children.has(id)){dropped++;alert("too many active subagents");return;}
+    children.get(id)?.close("aborted",true);
+    const child=makeStream();child.identify(ctx);child.journal(ctx,true);children.set(id,child);return child;
+  }
+  function closeSession(){
+    sessionEpoch++;
+    if(active()){
+      for(const c of children.values())c.close("aborted",true);
+      primary.close("aborted",true);
+    }
+    children.clear();primary=makeStream();probeId=lastProbe="";lastTrace="-";advisorToolEvents=0;
+  }
+  async function change(_event:unknown,ctx:ExtensionContext){
+    const child=childId(ctx);
+    if(child&&primary.agentKind){openChild(child,ctx);return;}
+    if(enabled&&!allowed(ctx,cfg))stop("directory changed");
+    closeSession();
+    if(cfg.config&&ctx.cwd){
+      let root:string;
+      try{root=canon(ctx.cwd);}catch{stop("working directory unavailable");return;}
+      const test=validationDirectory(root,cfg);
+      const next=test?cfg.config.validationProject:cfg.config.project;
+      if(project!==next){
+        await drain();
+        if(queue.length||flight||pending.size)discard();
+        project=projectAttribute.stringValue=next;
+      }
+      cfg={...cfg,cwd:root,project,reason:cfg.enabled?(test?"validation":"default"):cfg.reason};
+    }
+    primary.identify(ctx);
+    if(active())primary.journal(ctx,true);else await enable(ctx);
+  }
+  pi.on("session_start",change);pi.on("session_switch",change);pi.on("session_branch",change);
+  pi.on("session_clear",(_event,ctx)=>{
+    const child=childId(ctx),stream=child?children.get(child):primary;
+    if(active()&&stream){stream.close("aborted",true);stream.discard();stream.identify(ctx);}
+  });
+  // register only observer handlers: never return an override to a provider, tool or cache hook.
+  const observe=pi.on.bind(pi) as unknown as (name:string,observer:Observation)=>void;
+  for(const name of Object.keys(primary.handlers)){
+    observe(name,(e,ctx)=>{
+      if(!enabled||!active())return;
+      const child=childId(ctx);
+      if(child==="advisor"&&name==="tool_call"){
+        advisorToolEvents++;
+        if(primary.run)fields.get(primary.run)!["omp.advisor_tool_events_session"]=advisorToolEvents;
+      }
+      if(!child&&!allowed(ctx,cfg)){stop("context changed");return;}
+      const stream=child?children.get(child)??(["agent_start","before_agent_start"].includes(name)?openChild(child,ctx):undefined):primary;
+      if(!stream||stream.agentKind!==ctx.agent?.kind||stream.agentId!==hostId(ctx.agent?.id))return;
+      try{stream.handlers[name](e,ctx);}catch{warnings++;alert("event handler warning");}
+    });
+  }
+  async function drain(){
+    const {promise,resolve}=Promise.withResolvers<void>();
+    const timer=setTimeout(resolve,11500);
+    const wait=async()=>{while(queue.length||flight||pending.size)await Promise.all([flush(),...pending]);};
+    try{await Promise.race([wait(),promise]);}finally{clearTimeout(timer);}
+  }
+  pi.on("session_shutdown",async(_event,ctx)=>{
+    const child=ctx&&childId(ctx);
+    if(child){
+      const stream=children.get(child);
+      if(stream&&active()){stream.journal(ctx);stream.close("aborted",true);}
+      children.delete(child);return;
+    }
+    clearInterval(timer);
+    if(ctx&&active())primary.journal(ctx);
+    closeSession();await drain();closed=true;stop("closed");
+  });
+  const state=()=>active()?"active":("off ("+reasonOff+")");
+  const tell=(ctx:ExtensionContext,message:string,level:"info"|"warning"|"error"="info")=>ctx.ui.notify(message,level);
+  function nativeState(){
+    // Detection is deliberately advisory: the extension does not own the process-wide SDK.
+    if(process.env.OTEL_SDK_DISABLED?.toLowerCase()==="true"||process.env.OTEL_TRACES_EXPORTER==="none")return "disabled by environment";
+    const hint=process.env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT||process.env.OTEL_EXPORTER_OTLP_ENDPOINT?
+      "endpoint configured":"not detected in environment";
+    return hint+"; independent route cannot be verified here. Verify the native Phoenix project, access and retention separately if enabled";
+  }
+  function reportArgs(args:string,daysDefault:number){
+    if(!args.trim())return daysDefault;
+    const raw=args.trim();return /^\d{1,2}$/.test(raw)&&Number(raw)>=1&&Number(raw)<=90?Number(raw):0;
+  }
+  function allowLocalReport(ctx:ExtensionContext){
+    active();
+    return !!cfg.settingsFile&&allowed(ctx,cfg)&&!denial(cfg);
+  }
+  function reportRows(ctx:ExtensionContext,days:number){
+    if(!days){tell(ctx,"Use a window of 1–90 days.","warning");return;}
+    if(!allowLocalReport(ctx)){
+      tell(ctx,"Local reports require an installed client with valid settings and no persistent stop.","warning");return;
+    }
+    try{
+      primary.journal(ctx);
+      const rows=localUsage(cfg).rows,now=Date.now();
+      usageState="ready";
+      return rows.filter(row=>Date.parse(row.time)>=now-days*day);
+    }catch(e){
+      usageState=e instanceof UsageBusy?"busy":"unavailable";
+      tell(ctx,"Local usage "+usageState+". Check state permissions; inspect usage.lock with OMP closed."+usageCoverage(),"error");
+    }
+  }
+  const totals=(rows:UsageEvent[])=>{
+    let usd=0,missingCost=0,missingTokens=0,tokens=0,failed=0;
+    for(const row of rows){
+      if(row.usd===undefined)missingCost++;else usd+=row.usd;
+      if(row.tokens===undefined)missingTokens++;else tokens+=row.tokens;
+      if(row.status!=="ok")failed++;
+    }
+    return {usd,missingCost,missingTokens,tokens,failed};
+  };
+  type Action={
+    name:string;description:string;parameter?:"days"|"trace-id";modes?:Record<string,string>;
+    run:(ctx:ExtensionContext,arg:string)=>void|Promise<void>;
+  };
+  const actions:Action[]=[
+    {name:"status",description:"Show delivery acknowledgments, queue and drops",run:showStatus},
+    {name:"doctor",description:"Check settings and exporters without sending a probe",run:showDoctor},
+    {name:"health",description:"Read independent backend storage health",run:showHealth},
+    {name:"explain",description:"Explain capture, routing and retention",run:explain},
+    {name:"session",description:"Show OMP identifiers and recent trace IDs",run:showSession},
+    {name:"trace",parameter:"trace-id",description:"Link to the latest or a recent Phoenix trace",run:showTrace},
+    {name:"request",description:"Show the last request, route and timing",run:showRequest},
+    {name:"context",description:"Inspect the context window and token categories",run:showContext},
+    {name:"usage",description:"Compare captured usage with OMP session totals",run:showUsage},
+    {name:"cost",parameter:"days",description:"Estimate retained spend over 1–90 days (default 7)",run:showCost},
+    {name:"budget",description:"Check daily and monthly UTC budgets",run:showBudget},
+    {name:"compare",parameter:"days",description:"Compare models over 1–90 days (default 7)",run:compare},
+    {name:"export",description:"Write a local usage snapshot in managed storage",run:exportUsage},
+    {name:"test",description:"Send one synthetic trace and metric",run:probe,modes:{
+      validate:"Send a probe and tag subsequent session telemetry",
+      "end-to-end":"Send a probe and verify storage through the broker",
+    }},
+    {name:"off",description:"Pause managed capture for this session",run:pause,modes:{
+      persistent:"Disable this installation until DISABLED is removed and OMP restarts",
+    }},
+    {name:"on",description:"Resume managed capture in this session",run:resume},
+    {name:"help",description:"List commands and arguments",run:showHelp},
+  ];
+  function syntax(action:Action){
+    const parameter=action.parameter??Object.keys(action.modes??{}).join("|");
+    return "/otel "+action.name+(parameter?` [${parameter}]`:"");
+  }
+  function showHelp(ctx:ExtensionContext){
+    tell(ctx,actions.map(action=>`${syntax(action)} — ${action.description}`).join("\n"));
+  }
+  pi.registerCommand("otel",{
+    description:"Inspect OMP telemetry, check delivery and control capture",
+    getArgumentCompletions(prefix){
+      const [name,part,extra]=prefix.trimStart().toLowerCase().split(/\s+/);
+      if(extra!==undefined)return null;
+      if(part===undefined){
+        const matches=actions.filter(a=>a.name.startsWith(name));
+        return matches.length?matches.map(a=>({value:a.name,label:a.name,description:a.description})):null;
+      }
+      const action=actions.find(a=>a.name===name);
+      if(!action)return null;
+      const choices=action.parameter==="trace-id"
+        ?[...new Set([lastTrace,...primary.recent])].filter(hexId)
+        :action.parameter==="days"?["1","7","14","30","90"]:Object.keys(action.modes??{});
+      const matches=choices.filter(choice=>choice.startsWith(part));
+      // OMP replaces the entire argument prefix, not just its last word.
+      return matches.length?matches.map(choice=>({value:`${name} ${choice}`,label:choice,
+        description:action.modes?.[choice]??action.description})):null;
+    },
+    async handler(args,ctx){
+      let input=args.trim();
+      if(!input){
+        if(!ctx.hasUI||ctx.mode!=="tui")return showHelp(ctx);
+        const options=actions.flatMap(({name,description,modes})=>[
+          {label:name,description},
+          ...Object.entries(modes??{}).map(([mode,description])=>({label:`${name} ${mode}`,description})),
+        ]);
+        const selected=await ctx.ui.select("OMP telemetry",options);
+        if(!selected)return;
+        input=selected;
+      }
+      const [name,arg="",extra]=input.split(/\s+/);
+      const action=actions.find(a=>a.name===name);
+      if(!action)return tell(ctx,"Unknown telemetry command. Use /otel help.","warning");
+      if(extra!==undefined||(arg&&!action.parameter&&(!action.modes||!Object.hasOwn(action.modes,arg)))){
+        return tell(ctx,`Usage: ${syntax(action)}`,"warning");
+      }
+      await action.run(ctx,arg);
+    },
+  });
+  function showDoctor(ctx:ExtensionContext){
+    const local=cfg.config?"ready":"missing or invalid", central=control(cfg,cfg.source);
+    tell(ctx,`OTel ${version} doctor • installed settings=${local} (${cfg.reason}) • central control=${central} • exporter=${state()} • native traces=${nativeState()} • usage=${usageState}${usageCoverage()}. Use /otel health for storage monitoring or /otel test for transport.`);
+  }
+  function showHealth(ctx:ExtensionContext){
+    if(!cfg.controlDir){tell(ctx,"OTel backend health unavailable: central control not configured. /otel test checks transport only.","warning");return;}
+    const central=control(cfg,cfg.source);
+    if(!approvedControl.includes(central)){tell(ctx,"OTel backend health unavailable: "+central,"warning");return;}
+    try{
+      const health=join(directory(cfg.controlDir),"health");
+      const body=statOrMissing(health)?readSmall(join(directory(health),"health.json"),4096,true):undefined;
+      if(body===undefined){tell(ctx,"OTel backend health report missing.","warning");return;}
+      const r=JSON.parse(body),at=isoTime(r?.checkedAt);
+      if(!Number.isFinite(at)||at>Date.now()+60000||typeof r?.ok!=="boolean"||num(r.latencyMs)===undefined)throw Error();
+      if(Date.now()-at>15*60000){tell(ctx,"OTel backend health report stale (more than 15 minutes old).","warning");return;}
+      tell(ctx,`OTel backend ${r.ok?"healthy":"unhealthy"} • checked ${r.checkedAt} • ${r.latencyMs} ms`,r.ok?"info":"warning");
+    }catch{tell(ctx,"OTel backend health report invalid or unreadable.","warning");}
+  }
+  function showTrace(ctx:ExtensionContext,arg:string){
+    if(!active()||!allowed(ctx,cfg)){tell(ctx,"Trace links require an active session.","warning");return;}
+    const trace=arg||lastTrace;
+    if(!hexId(trace)||(trace!==lastTrace&&!primary.recent.includes(trace))){tell(ctx,"No matching local trace. Use /otel session for recent trace IDs.","warning");return;}
+    const projectId=cfg.config?.phoenixProjects?.[project], phoenix=cfg.config?.phoenixOrigin;
+    const suffix=projectId?`/projects/${encodeURIComponent(projectId)}/traces/${trace}`:`/redirects/traces/${trace}`;
+    tell(ctx,`OTel trace ${trace} • project=${project} • ${phoenix?phoenix+suffix+" (link does not verify storage)":"configure a trusted phoenixOrigin for a direct link"}.`);
+  }
+  function explain(ctx:ExtensionContext){
+    const why=denial(cfg)??cfg.reason;
+    tell(ctx,`OTel ${state()} • full local capture • route=${why} • project=${project} • revision=${cfg.revision} • runtime=${runtime} • usage retention=${cfg.config?.retentionDays??30}d • native traces=${nativeState()}. OMP identifiers and text are recorded; the client sends content as is, including possible secrets. Server retention is independent.`);
+  }
+  function showCost(ctx:ExtensionContext,args:string){
+    const days=reportArgs(args,7),rows=reportRows(ctx,days);if(!rows)return;
+    const s=totals(rows);
+    const auxiliary=rows.filter(row=>row.purpose).length;
+    tell(ctx,`OTel local estimated cost (${days}d) USD ${rows.length===s.missingCost?"unknown":s.usd.toFixed(6)} • responses=${rows.length-auxiliary} tokens=${rows.length===s.missingTokens?"unknown":s.tokens} auxiliary=${auxiliary} missingCost=${s.missingCost} missingTokens=${s.missingTokens} • retained rows only, not provider billing.${usageCoverage()}`);
+  }
+  function showBudget(ctx:ExtensionContext){
+    const limits=cfg.config?.budgets;
+    if(!limits){tell(ctx,"OTel budgets not configured in the installed settings.");return;}
+    const rows=reportRows(ctx,32);if(!rows)return;
+    const date=new Date().toISOString();
+    const lines=[["daily",date.slice(0,10),limits.dailyUSD],["monthly",date.slice(0,7),limits.monthlyUSD]].map(([period,prefix,limit])=>{
+      const current=rows.filter(row=>row.time.startsWith(String(prefix))), s=totals(current);
+      const oldest=current.reduce((first,row)=>row.time<first?row.time:first,date);
+      const start=prefix+(period==="monthly"?"-01":"")+"T00:00:00.000Z";
+      const status=s.usd>Number(limit)?"exceeded":s.missingCost||!current.length?"unknown":
+        oldest>start?"incomplete coverage; below limit in retained rows only":"below limit in retained rows only";
+      return `${period} ${status}: ${s.usd.toFixed(6)} / ${limit} USD estimated; missingCost=${s.missingCost}; oldest retained=${current.length?oldest:"none"}`;
+    });
+    tell(ctx,"OTel budget (UTC; advisory, local retained usage only) • "+lines.join(" • ")+usageCoverage());
+  }
+  function compare(ctx:ExtensionContext,args:string){
+    const days=reportArgs(args,7),rows=reportRows(ctx,days);if(!rows)return;
+    const groups=new Map<string,UsageEvent[]>();
+    for(const row of rows){
+      if(row.purpose)continue;
+      const key=row.provider+"/"+row.model,group=groups.get(key);if(group)group.push(row);else groups.set(key,[row]);
+    }
+    const items=[...groups].sort((a,b)=>b[1].length-a[1].length||a[0].localeCompare(b[0])).slice(0,20).map(([group,values])=>{
+      const s=totals(values), durations=values.map(v=>v.durationMs!).sort((a,b)=>a-b);
+      return `${group}: n=${values.length} errors/aborts=${s.failed} p50=${durations[Math.ceil(values.length/2)-1]}ms p95=${durations[Math.ceil(values.length*.95)-1]}ms estimatedUSD=${s.missingCost===values.length?"unknown":s.usd.toFixed(6)} missingCost=${s.missingCost}`;
+    });
+    tell(ctx,`OTel model comparison (${days}d, up to 20 models; observed, not controlled)${usageCoverage()}\n${items.join("\n")||"No retained responses."}`);
+  }
+  function exportUsage(ctx:ExtensionContext){
+    if(!allowLocalReport(ctx)){tell(ctx,"Export requires valid installed settings and no persistent stop.","warning");return;}
+    try{
+      primary.journal(ctx);
+      const {filename,rows}=localUsage(cfg,undefined,true);
+      usageState="ready";
+      tell(ctx,`OTel wrote ${rows.length} sanitized usage rows to ${filename} in managed state. No upload performed.${usageCoverage()}`);
+    }catch(e){
+      usageState=e instanceof UsageBusy?"busy":"unavailable";
+      tell(ctx,"Could not write local usage export: ledger "+usageState+"."+usageCoverage(),"error");
+    }
+  }
+  async function resume(ctx:ExtensionContext){
+    if(!allowed(ctx,cfg)||ctx.isIdle?.()===false){tell(ctx,"Resume from an idle OMP session.","warning");return;}
+    paused=false;await enable(ctx);tell(ctx,"OTel "+state());
+  }
+  function pause(ctx:ExtensionContext,mode:string){
+    if(mode==="persistent"){
+      paused=true;stop("paused");
+      try{
+        stateDirectory(cfg);
+        const file=emergency(cfg);
+        if(!statOrMissing(file))writeFileSync(file,"disabled\n",{flag:"wx",mode:0o600});
+        reasonOff="persistent disable";
+        ctx.ui.notify("OTel disabled for this installation. Remove the local DISABLED file and restart OMP to resume. Separate native exporters are unaffected.","warning");
+      }catch{ctx.ui.notify("Only this instance paused. Could not persist. Close OMP and check state directory permissions.","error");}
+      return;
+    }
+    paused=true;stop("paused");ctx.ui.notify("OTel paused until /otel on or restart. In-flight requests may complete. Separate native exporters are unaffected.","info");
+  }
+  function showSession(ctx:ExtensionContext){
+    tell(ctx,`session=${primary.sid??"-"} agent=${primary.agentId??"-"} runs=${primary.runCount} advisorToolEvents=${advisorToolEvents} probe=${lastProbe||"-"} validation=${probeId||"-"} recent=${primary.recent.join(" ")}`);
+  }
+  function showRequest(ctx:ExtensionContext){
+    const r=primary.lastRequest;
+    if(!r){tell(ctx,"No captured assistant response in this session.");return;}
+    tell(ctx,`OTel request=${r.requestId??"-"} response=${r.responseId??"-"} trace=${r.trace} span=${r.spanId} entry=${r.entryId??"-"} • ${r.provider}/${r.requestedModel??r.model} • reported=${r.model} upstream=${r.upstreamProvider??"-"}/${r.upstreamModel??"-"} tier=${r.serviceTier??"-"} • ${r.status} ${r.durationMs}ms ttft=${r.ttftMs??"-"}ms retries=${r.providerRetries??"-"}`);
+  }
+  async function showContext(ctx:ExtensionContext){
+    const info=await contextInfo(ctx);
+    if(!info||!Object.values(info.gauges).some(v=>v!==undefined)){tell(ctx,"OMP context usage unavailable.");return;}
+    const g=info.gauges;
+    tell(ctx,`OMP context • window=${g["omp.context.window_tokens"]??"-"} used=${g["omp.context.used_tokens"]??"-"} free=${g["omp.context.free_tokens"]??"-"} threshold=${g["omp.context.compact_threshold_tokens"]??"-"} • ${Array.from(info.categories,([id,tokens])=>id+"="+tokens).join(" ")}`);
+  }
+  function showUsage(ctx:ExtensionContext){
+    const native=Object.entries(sessionTotals(ctx)).map(([k,v])=>k.slice("omp.session.".length)+"="+v).join(" ");
+    tell(ctx,"OMP captured usage "+Object.entries(primary.usage).map(([k,v])=>k+"="+(k==="usd"?v.toFixed(9):v)).join(" ")+
+      "\nOMP session (includes child cost; not additive): "+(native||"unavailable"));
+  }
+  async function verifyStorage(sampleId:string,mark:AbortController){
+    if(!cfg.controlDir)return "central broker not configured";
+    try{
+      const root=directory(cfg.controlDir);
+      const reports=directory(join(root,"reports"));
+      if(!active()||mark!==cancellation)return "capture stopped";
+      publish(join(directory(join(root,"requests")),sampleId+".json"),JSON.stringify({id:sampleId,project,client:instance})+"\n",0o640);
+      const deadline=performance.now()+45000;
+      while(performance.now()<deadline){
+        if(!active()||mark!==cancellation)return "capture stopped";
+        const report=join(reports,sampleId+".json"),entry=statOrMissing(report);
+        const body=entry?.nlink===2?undefined:readSmall(report,4096);
+        if(body!==undefined){
+          const r=JSON.parse(body);
+          if(r?.id!==sampleId||r.project!==project||r.client!==instance||typeof r.stored!=="boolean"||
+             !Number.isSafeInteger(r.traceCount)||r.traceCount<0||!Number.isSafeInteger(r.metricCount)||r.metricCount<0||num(r.latencyMs)===undefined)return "invalid broker report";
+          if(r.stored===true&&r.traceCount===1&&r.metricCount===1)return {latency:r.latencyMs};
+          return `broker reported stored=${r.stored} traces=${r.traceCount} metrics=${r.metricCount}`;
+        }
+        const {promise,resolve}=Promise.withResolvers<void>();
+        setTimeout(resolve,Math.min(500,Math.max(0,deadline-performance.now())));
+        await promise;
+      }
+      return "broker report timed out";
+    }catch{return "broker request or report unavailable";}
+  }
+  async function probe(ctx:ExtensionContext,mode:string){
+    if(!active()||!allowed(ctx,cfg)||ctx.isIdle?.()===false||probing||primary.run||lastProbe){
+      tell(ctx,"Use /otel test [validate|end-to-end] once per idle session with trace capture. Check /otel status.","warning");return;
+    }
+    probing=true;
+    try{
+      const sampleId=protocolId(32,primary.sid), mark=cancellation;
+      lastProbe=sampleId;
+      if(mode==="validate")probeId=sampleId;
+      const end=now(),at=attrs({"step9.run_id":sampleId,"step9.client":instance,"omp.runtime":runtime,"host.name":identity.device,"omp.project":project,"user.id":identity.user});
+      const sample={name:"omp.step9.transport",kind:1,traceId:sampleId,spanId:protocolId(16,primary.sid),startTimeUnixNano:(BigInt(end)-1000000n).toString(),endTimeUnixNano:end,
+        attributes:at.concat(attrs({"openinference.span.kind":"CHAIN"})),status:{code:1}};
+      const metric={name:"lab.omp.transport.check",unit:"1",gauge:{dataPoints:[{asDouble:1,timeUnixNano:end,attributes:at}]}};
+      const [t,m]=await Promise.all([post("traces",traceBody([sample]),1),post("metrics",metricBody([metric]),1)]);
+      accepted+=t.accepted;points+=m.accepted;dropped+=t.rejected;metricDrops+=m.rejected;
+      const ack=t.accepted===1&&m.accepted===1;
+      if(mark===cancellation)lastTrace=sampleId;
+      const detail=`${instance} traces=${t.accepted} (${t.result}) metrics=${m.accepted} (${m.result}) id=${sampleId}`;
+      if(mode!=="end-to-end"||!ack){tell(ctx,(ack?"ACCEPTED ":"CHECK ")+detail+(ack?" • transport ACK only":""),ack?"info":"error");return;}
+      const verified=await verifyStorage(sampleId,mark);
+      tell(ctx,typeof verified==="string"?`ACK ${detail} • storage not verified: ${verified}`:`VERIFIED ${detail} • stored one trace and metric • ${verified.latency} ms`,typeof verified==="string"?"warning":"info");
+    }finally{probing=false;}
+  }
+  async function showStatus(ctx:ExtensionContext){
+    await drain();
+    tell(ctx,instance+" "+version+" "+state()+" full project="+project+" service="+service+" | spans="+accepted+" metrics="+points+" queued="+queue.length+" dropped="+dropped+" metricDrops="+metricDrops+" warnings="+warnings+" unconfirmedSpans="+uncertain.traces+" unconfirmedMetrics="+uncertain.metrics+" pending="+(Number(!!flight)+pending.size+Number(probing))+" clipped="+cut+" fields="+([...clipped].join(",")||"-")+" trace="+lastTrace+" localUsageDeferred="+usageDeferred+" localUsageLost="+usageLost()+" localUsageWriteFailures="+usageWriteFailures+" localUsageSaturated="+usageSaturated+"\n"+history.join(" | "));
+  }
+}

@@ -1,0 +1,15 @@
+@oh-my-pi/pi-coding-agent 19.8.6 5GiMXQNR7rFpz+4q1ZQHIAQKueVaKCvXDOE3iVBcYciG9ZfvhqFKzIot9aX+JXA29Ykz2HYcO8Ds4ZWKuVCGQA==
+@oh-my-pi/pi-agent-core 19.8.6 TdfvxQxyXC71xXfWW1kD6A2p3qvt0GJmpcLYtTe+p35JQQ7+3bQfMoiOxVHGKdHNBgkVbUkTk2tG77Ft4pgfKQ==
+@oh-my-pi/pi-ai 19.8.6 Jzd2uw5RdqPeK4ab3wOfaj/icwzqSengAGztUR+zf/ybQEFI8izH7PkdfkhopOacH3/UNBk0umcC/DdaCHhFMw==
+@oh-my-pi/pi-utils 19.8.6 EmFpy0Fl9zYJKgJsNerh369NOJzhz3oZTwRWGauAVwyt798Iu4XPGoAUsFb8y5YlpLfqUStbx1sJneuBQvTcig==
+@oh-my-pi/pi-tui 19.8.6 fJOsK7lLa4sR7rLbOgm+ZMAxQO7a+/aK1ZtadCBagppUtjnlMvwEHpauK3lkpkYKNfEb8sHHmeZA4DCy5kon8Q==
+@oh-my-pi/omptype 19.8.6 cdaHxvXciR3irTWo43W6u1SnCuu4uLG7E1F3ujYfe00bJ5XkYhsRfwrItpwqQWyush0OaIFT0ST5fpX5CEDc2w==
+@oh-my-pi/pi-wire 19.8.6 39gVbkyL3zTBfkogkxqw1z0yzCJY6FxkcHL9BJCB89sZ6tCvHtb/hOB1fqJjlUK+Xbyj+TheK4gw6pDbJYO9yw==
+@oh-my-pi/omp-stats 19.8.6 D8GiNQXDa+KgPwUTqtcMU6amdAUj3FUxlBT3mm3KN9MQ68C/YWLDp2MvVZavyTnJqOGKRvJe/+GDCJsREYx14Q==
+@oh-my-pi/pi-catalog 19.8.6 Fvna8XqgDzXEuYf9Kv0Arb+iI0KTIXMp8+0oXorSPDWhPxaJwX2+QsXB/jSkbQRuLcFmeRtMyZX7PDk+lS1EuQ==
+@oh-my-pi/pi-mnemopi 19.8.6 3ISp+fL0XF0lb7QqK3piZMSTqclamYSjAH7M7bxuQXAxRhTYPBC7ThTDrHJjxhjQhaV9F59QA0oyHbRNSV0xHg==
+@oh-my-pi/pi-natives 19.8.6 2MEPcO60lSVT3nyhK9ckJfaBuazt9oFpp0zBWEURBF3oF1ApeAV0x8dWsfyihmZY/3qRF9wx7OfvrhOTMuo4TA==
+@oh-my-pi/snapcompact 19.8.6 Gv5anSwXcytya2yc6qY720InAsZW2z1p3kc+d3uCDhQoagh1U1MYuLnFcZ5g8BynMdeWSVUrjSs5Qb93nWJ9Vw==
+typescript 6.0.3 y2TvuxSZPDyQakkFRPZHKFm+KKVqIisdg9/CZwm9ftvKXLP8NRWj38/ODjNbr43SsoXqNuAisEf1GdCxqWcdBw==
+@types/node 22.19.17 wGdMcf+vPYM6jikpS/qhg6WiqSV/OhG+jeeHT/KlVqxYfD40iYJf9/AE1uQxVWFvU7MipKRkRv8NSHiCGgPr8Q==
+undici-types 6.21.0 iwDZqg0QAGrg9Rav5H4n0M64c3mkR59cJ6wQp+7C4nI0gsmExaedaYLNO44eT4AtBBwjbTiGPMlt2Md0T9H9JQ==

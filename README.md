@@ -1,0 +1,76 @@
+# OMP Observability
+
+Export Oh My Pi sessions as OTLP/HTTP JSON traces and metrics to a gateway you control. Inspect the current request, token counts, cost estimates, cache decisions, tool activity and delivery from `/otel`. Requires OMP 19.8.6 or newer and Git.
+
+**Off by default.** Until the active profile has a valid connection and settings, the plugin registers a local help command and no capture handlers. Installing it requires no account or npm setup.
+
+## Install
+
+```sh
+omp plugin marketplace add Actu4l-Human/omp-marketplace
+omp plugin install observability@actu4l-human
+```
+
+Add the marketplace only once per profile. Restart OMP and run `/otel doctor`. Expect **Observability disabled** on first use. Older hosts show an upgrade notice.
+
+Already use a manual or managed telemetry extension? Close OMP and back up the profile, including its stop markers. Disable and remove the other extension with its own manager before loading this one. Never run two owners of `/otel`. This plugin has independent credentials and stop controls. If central controls, credential storage or network pinning are mandatory, keep the managed installation until equivalent controls are in place. OMP's native exporters are independent and can duplicate data.
+
+## Decide whether to enable capture
+
+Enabling `full` exports system and user prompts, assistant output, tool arguments and results, paths, errors, session IDs, user and device labels, provider identifiers and usage in all workspaces for this profile, including headless use. Files read by tools can contain credentials. The extension does **no client-side secret masking**. Field limits do not protect private content. Only opt in if your gateway, destinations, retention, backups and access policies can handle this data. Verify authentication and redaction on all receiving paths with synthetic data first. Leave it disabled for sensitive profiles.
+
+The extension runs with your OMP account's permissions. It reads profile configuration and session events, writes usage history and optional stop and export files, and sends HTTPS requests to your configured gateway. Optional shared control uses a local or mounted directory. There is no hosted telemetry service or bundled server.
+
+## Configure one profile
+
+1. Close OMP. In the active **agent directory** (normally `~/.omp/agent` or `%USERPROFILE%\.omp\agent`), create a private `observability` directory. Use its native filesystem. On Linux and macOS use owner-only mode `0700` for the directory and `0600` for files. On Windows restrict the ACL to your account and trusted administrators. Avoid symlinks, shared directories, repositories and synchronized folders.
+2. Copy [settings.example.json](settings.example.json) there as `settings.json`. Customize the user and device aliases, project names, field limits, local retention days, cost thresholds and HTTPS Phoenix origin. The `~/otel-admin/omp-validation` subtree selects the validation project. All other paths use the main project. Budgets are informational. A Phoenix project mapping is optional.
+3. Create an empty file named `DISABLED` there to keep capture stopped during setup. With a private editor, save `connection.json` in the same directory. This file contains the bearer token in plaintext. Never paste the token into a chat, a command, an issue or source control. The example deliberately cannot connect.
+
+```json
+{
+  "capture": "full",
+  "instance": "workstation-1",
+  "endpoint": "https://collector.example.invalid",
+  "token": "REPLACE_PRIVATELY"
+}
+```
+
+4. Use a lowercase HTTPS origin without a path, trailing slash, query or embedded credentials. A non-default port is allowed. Use a dedicated 64-character lowercase hexadecimal ingest token. The gateway must accept bearer-authenticated OTLP/HTTP JSON at `/v1/traces` and `/v1/metrics` and respond with HTTP 200 and JSON. Redirects are rejected. Keep TLS verification enabled.
+5. Restart and check `/otel doctor` for the persistent stop. To opt in, close OMP, remove **only your intentional setup stop**, restart in an isolated workspace and run `/otel explain`, `/otel test` and `/otel status`. The probe sends a synthetic trace and gauge without calling a model. Confirm the exact ID in both destinations. Acceptance alone cannot prove storage.
+6. Close and restart OMP after any settings, credential or endpoint change. Invalid files, changed settings, unavailable control directories and stop markers block capture. If setup fails, inspect file locations, permissions, host version, gateway TLS and token format privately.
+
+For optional shared control add `controlDir` as an absolute trusted directory in `connection.json`. Administrators control `DISABLED` and optional `settings.json` there. Shared settings must match the local file byte for byte. Do not share `connection.json`. Use `/otel test end-to-end` and `/otel health` only with a compatible independent broker, its request/report directories and health publisher.
+
+## Operate and remove
+
+| Command | Effect |
+| --- | --- |
+| `/otel off` | Pause this session. In-flight requests may finish. |
+| `/otel off persistent` | Write a local `DISABLED` marker. Confirm success and close other sessions. |
+| `/otel on` | Resume a paused session if all controls permit it. Cannot override a persistent stop. |
+| `/otel request` and `/otel context` | Inspect recent request and context measurements. |
+| `/otel export` | Write a local usage snapshot. Protect exported files separately. |
+| `/otel help` | List all commands. |
+
+Usage history in the profile is bounded by retention and size. Local stops and uninstall do not delete remote data, usage files, credentials or exports. To remove the plugin, stop capture, close active sessions and run `omp plugin uninstall observability@actu4l-human`. Retire credentials and private files separately. Restore any previous client only after checking settings and stop state.
+
+## Updates
+
+```sh
+omp plugin marketplace update actu4l-human
+omp plugin upgrade --dry-run
+omp plugin upgrade observability@actu4l-human
+```
+
+Restart OMP after upgrading. Catalog refresh and plugin installation are separate operations.
+
+## Development and releases
+
+Use Node 24 or newer for `npm test`. Run `node test/cli.mjs` with standalone OMP on PATH. It uses a disposable profile and a local fixture without model calls. On Linux, `bash scripts/typecheck.sh` checks the pinned SDK in a temporary directory.
+
+Change the stable `package.json` version when releasing. Pushes to `main` run tests on Windows and Linux against the minimum and latest stable OMP, strict type checking and a secret scan. A successful new version publishes a GitHub release at that commit. Existing tags are never moved. The [marketplace updater](https://github.com/Actu4l-Human/omp-marketplace/actions/workflows/check-updates.yml) checks published releases daily at 06:17 UTC and proposes a version, tag and SHA update for review. The catalog changes after the PR passes its checks and merges.
+
+## License
+
+AGPL-3.0-or-later. See [LICENSE](LICENSE). The OMP download helper is adapted from the marketplace under its [MIT license](scripts/LICENSE-marketplace).

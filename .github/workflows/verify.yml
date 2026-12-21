@@ -1,0 +1,90 @@
+name: Verify and release
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        omp: [v19.8.6, latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm test
+      - run: node scripts/download-omp.mjs ${{ matrix.omp }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - run: node test/cli.mjs
+
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: bash scripts/typecheck.sh
+      - name: Check for credentials
+        run: |
+          curl -fsSL --retry 2 --max-time 90 https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz -o "$RUNNER_TEMP/scan.tgz"
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $RUNNER_TEMP/scan.tgz" | sha256sum --check --strict
+          tar -xzf "$RUNNER_TEMP/scan.tgz" -C "$RUNNER_TEMP" gitleaks
+          "$RUNNER_TEMP/gitleaks" dir --redact --no-banner .
+
+  release:
+    needs: [test, verify]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency: publish-stable
+    permissions:
+      contents: write
+    steps:
+      - name: Publish a new stable package version at the tested commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_REPOSITORY"
+          head=$(gh api "repos/$repo/commits/main" --jq .sha)
+          [[ "$head" == "$GITHUB_SHA" ]] || { echo "Superseded commit"; exit 0; }
+          pkg=$(gh api "repos/$repo/contents/package.json?ref=$GITHUB_SHA" --jq .content | base64 -d)
+          version=$(jq -er '.version' <<<"$pkg")
+          [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          jq -e '.name=="@actu4l-human/omp-observability" and .license=="AGPL-3.0-or-later" and .omp.extensions==["./index.ts"]' <<<"$pkg"
+          tag="v$version"
+          latest=$(gh api "repos/$repo/releases?per_page=100" --jq '[.[]|select(.draft==false and .prerelease==false)][0].tag_name // ""')
+          if [[ "$latest" == "$tag" ]]; then
+            echo "Version already released. Bump package.json for a new release."
+            exit 0
+          fi
+          if [[ -n "$latest" ]]; then
+            [[ "$latest" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            [[ "$(printf '%s\n' "$tag" "$latest" | sort -V | tail -1)" == "$tag" ]]
+          fi
+          refs=$(gh api "repos/$repo/git/matching-refs/tags/$tag" --jq '.[].ref')
+          if grep -Fxq "refs/tags/$tag" <<<"$refs"; then
+            echo "Existing tag requires manual verification."
+            exit 1
+          fi
+          gh release create "$tag" -R "$repo" --target "$GITHUB_SHA" --title "OMP Observability $tag" --generate-notes --notes "Opt-in OpenTelemetry for OMP 19.8.6 or newer. Full capture can include secrets. Review the [setup and privacy guide](https://github.com/$repo/blob/$GITHUB_SHA/README.md) before enabling."
