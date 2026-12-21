@@ -57,10 +57,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     concurrency: publish-stable
+    outputs:
+      tag: ${{ steps.publish.outputs.tag }}
     permissions:
       contents: write
     steps:
       - name: Publish a new stable package version at the tested commit
+        id: publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -88,3 +91,14 @@ jobs:
             exit 1
           fi
           gh release create "$tag" -R "$repo" --target "$GITHUB_SHA" --title "OMP Observability $tag" --generate-notes --notes "Opt-in OpenTelemetry for OMP 19.8.6 or newer. Full capture can include secrets. Review the [setup and privacy guide](https://github.com/$repo/blob/$GITHUB_SHA/README.md) before enabling."
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  # Releases created by GITHUB_TOKEN do not trigger another release workflow.
+  notify-marketplace:
+    needs: release
+    if: needs.release.outputs.tag != ''
+    uses: ./.github/workflows/notify-marketplace.yml
+    with:
+      tag: ${{ needs.release.outputs.tag }}
+    permissions:
+      contents: read

@@ -1,0 +1,32 @@
+name: Forward published release
+on:
+  release:
+    types: [published, released]
+
+permissions: {}
+
+jobs:
+  forward:
+    # Automated publishers call Notify marketplace directly. Release events run on a tag,
+    # so forward only the tag name to main and keep App credentials out of this job.
+    if: >-
+      github.repository == 'Actu4l-Human/omp-observability' &&
+      github.actor != 'github-actions[bot]' &&
+      !github.event.release.draft && !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      actions: write
+    concurrency:
+      group: forward-marketplace-${{ github.event.release.id }}
+      cancel-in-progress: true
+    steps:
+      - name: Request verification on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || exit 0
+          gh workflow run notify-marketplace.yml -R "$GITHUB_REPOSITORY" --ref main -f "tag=$TAG"

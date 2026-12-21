@@ -1,0 +1,67 @@
+name: Notify marketplace
+on:
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published stable GitHub release tag to announce
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  notify:
+    if: >-
+      github.repository == 'Actu4l-Human/omp-observability' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: automation
+    env:
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: Confirm a published stable release before requesting a token
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          for delay in 0 3 10 20; do
+            sleep "$delay"
+            if gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" |
+              jq -e '.tag_name == env.TAG and .draft == false and .prerelease == false and .published_at != null' >/dev/null; then
+              exit 0
+            fi
+          done
+          echo 'Could not verify a published stable release.' >&2
+          exit 1
+      - name: Mint a token for the marketplace repository only
+        id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.AUTOMATION_APP_CLIENT_ID }}
+          private-key: ${{ secrets.AUTOMATION_APP_PRIVATE_KEY }}
+          owner: Actu4l-Human
+          repositories: omp-marketplace
+          permission-contents: write
+      - name: Ask the marketplace to discover current releases
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+          BOT_ID: ${{ vars.AUTOMATION_APP_BOT_ID }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$APP_SLUG" = actu4l-automation
+          test -n "$BOT_ID"
+          test "$(gh api 'users/actu4l-automation%5Bbot%5D' --jq .id)" = "$BOT_ID"
+          jq -n '{event_type: "omp-plugin-released", client_payload: {repository: env.GITHUB_REPOSITORY, tag: env.TAG}}' |
+            gh api --method POST repos/Actu4l-Human/omp-marketplace/dispatches --input -
+          echo "Announced $GITHUB_REPOSITORY $TAG to the marketplace."
