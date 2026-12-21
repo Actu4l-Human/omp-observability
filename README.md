@@ -69,7 +69,9 @@ Restart OMP after upgrading. Catalog refresh and plugin installation are separat
 
 Use Node 24 or newer for `npm test`. Run `node test/cli.mjs` with standalone OMP on PATH. It uses a disposable profile and a local fixture without model calls. On Linux, `bash scripts/typecheck.sh` checks the pinned SDK in a temporary directory.
 
-Change the stable `package.json` version when releasing. Pushes to `main` run tests on Windows and Linux against the minimum and latest stable OMP, strict type checking and a secret scan. A successful new version publishes a GitHub release at that commit. Existing tags are never moved. The [marketplace updater](https://github.com/Actu4l-Human/omp-marketplace/actions/workflows/check-updates.yml) checks published releases daily at 06:17 UTC and proposes a version, tag and SHA update for review. The catalog changes after the PR passes its checks and merges.
+Change the stable `package.json` version when releasing. Pushes to `main` run tests on Windows and Linux against the minimum and latest stable OMP, strict type checking and a secret scan. A successful new version publishes a GitHub release at that commit. Existing tags are never moved.
+
+Review code, permissions and dependencies before publishing. The [marketplace updater](https://github.com/Actu4l-Human/omp-marketplace/actions/workflows/check-updates.yml) checks stable releases daily at 06:17 UTC. It opens a PR with the release version, tag and commit SHA. Eligible plugin updates [merge automatically](https://github.com/Actu4l-Human/omp-marketplace/blob/main/docs/publishing.md#automatic-merges) once all six marketplace checks pass and the release is verified again. Installed copies still require a local upgrade.
 
 ## License
 
