@@ -1,6 +1,6 @@
 {
   "name": "@actu4l-human/omp-observability",
-  "version": "2.1.1",
+  "version": "2.1.2",
   "type": "module",
   "description": "Opt-in OpenTelemetry traces and metrics for Oh My Pi",
   "license": "AGPL-3.0-or-later",
