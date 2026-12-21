@@ -2,10 +2,11 @@ import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {join,resolve} from 'node:path';
 import {tmpdir} from 'node:os';
-import {mkdir,mkdtemp,writeFile,copyFile,rm} from 'node:fs/promises';
+import {realpath,mkdir,mkdtemp,writeFile,copyFile,rm} from 'node:fs/promises';
 import assert from 'node:assert/strict';
 
-const home=await mkdtemp(join(tmpdir(),'omp-observe-'));
+// Windows TEMP may be a short 8.3 alias. Give OMP the canonical profile path.
+const home=await realpath(await mkdtemp(join(process.env.RUNNER_TEMP||tmpdir(),'omp-observe-')));
 const root=resolve(import.meta.dirname,'..');
 const agent=join(home,'.omp','agent');
 const workspace=join(home,'workspace');
