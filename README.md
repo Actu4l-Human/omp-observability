@@ -75,6 +75,14 @@ Review code, permissions and dependencies before publishing. Publishing a stable
 
 The automated publisher calls the notification workflow directly after creating the release. Manual releases [forward the tag](.github/workflows/release-published.yml) to `main`. The notification job checks the stable release before minting a short-lived token scoped to the marketplace. Keep the shared App key in the main-only `automation` environment. See [setup and recovery](https://github.com/Actu4l-Human/omp-marketplace/blob/main/docs/publishing.md#release-notifications). To retry a delivery, run `gh workflow run notify-marketplace.yml --ref main -f tag=v2.1.1` with the published tag.
 
+### Verified upstream releases
+
+An authenticated `standalone-release` delivery can advance this package to a newer stable version. The normal delivery carries the version and the approved SHA-256 of `index.ts`. A code update can include a compressed standalone entry point and the digest it replaces. An unexpected public edit stops the update. This workflow never fetches upstream repositories, installations or settings.
+
+[Verify and release](.github/workflows/verify.yml) accepts deliveries from the configured App on `main`. It tests the proposed files on Windows and Linux with both supported OMP targets, runs type checking and scans for credentials. A separate job reconstructs the files from the same delivery without executing the extension. It commits only `package.json` and, when changed, `index.ts`. A normal push verifies that commit again before publishing and notifying the marketplace. Repeated or older versions leave the branch unchanged.
+
+If a check fails, inspect the failed step before asking the publisher to replay the release. A changed base requires a fresh delivery. For a missed publication after the commit landed, rerun **Verify and release** on `main`. Never move a published tag. The `automation` environment must allow only `main`. Install the App on this repository and keep its client ID and numeric bot ID in repository variables. The short-lived write token for the commit is scoped to this repository.
+
 ## License
 
 AGPL-3.0-or-later. See [LICENSE](LICENSE). The OMP download helper is adapted from the marketplace under its [MIT license](scripts/LICENSE-marketplace).

@@ -5,6 +5,8 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  repository_dispatch:
+    types: [standalone-release]
 
 permissions:
   contents: read
@@ -26,10 +28,15 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
-      - run: npm test
+      - name: Stage a verified standalone delivery
+        if: github.event_name == 'repository_dispatch'
+        env:
+          BOT_ID: ${{ vars.AUTOMATION_APP_BOT_ID }}
+        run: node scripts/stage-release.mjs
       - run: node scripts/download-omp.mjs ${{ matrix.omp }}
         env:
           GH_TOKEN: ${{ github.token }}
+      - run: npm test
       - run: node test/cli.mjs
 
   verify:
@@ -43,17 +50,75 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
+      - name: Stage a verified standalone delivery
+        if: github.event_name == 'repository_dispatch'
+        env:
+          BOT_ID: ${{ vars.AUTOMATION_APP_BOT_ID }}
+        run: node scripts/stage-release.mjs
       - run: bash scripts/typecheck.sh
       - name: Check for credentials
         run: |
           curl -fsSL --retry 2 --max-time 90 https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz -o "$RUNNER_TEMP/scan.tgz"
           echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $RUNNER_TEMP/scan.tgz" | sha256sum --check --strict
           tar -xzf "$RUNNER_TEMP/scan.tgz" -C "$RUNNER_TEMP" gitleaks
-          "$RUNNER_TEMP/gitleaks" dir --redact --no-banner .
+          "$RUNNER_TEMP/gitleaks" dir --redact=100 --ignore-gitleaks-allow --no-banner .
+
+  sync:
+    needs: [test, verify]
+    if: >-
+      github.event_name == 'repository_dispatch' && github.ref == 'refs/heads/main' &&
+      github.repository == 'Actu4l-Human/omp-observability' &&
+      github.actor == 'actu4l-automation[bot]' && github.actor_id == vars.AUTOMATION_APP_BOT_ID
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: automation
+    steps:
+      # Start over at the exact public commit tested above. Never execute the proposed
+      # extension or consume test artifacts in the job that can update main.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Rebuild the two permitted files from the verified delivery
+        id: stage
+        env:
+          BOT_ID: ${{ vars.AUTOMATION_APP_BOT_ID }}
+        run: node scripts/stage-release.mjs
+      - name: Request write access to this repository only
+        if: steps.stage.outputs.version != ''
+        id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.AUTOMATION_APP_CLIENT_ID }}
+          private-key: ${{ secrets.AUTOMATION_APP_PRIVATE_KEY }}
+          permission-contents: write
+      - name: Commit the tested version without overwriting concurrent changes
+        if: steps.stage.outputs.version != ''
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+          BOT_ID: ${{ vars.AUTOMATION_APP_BOT_ID }}
+          VERSION: ${{ steps.stage.outputs.version }}
+        run: |
+          set -euo pipefail
+          test "$APP_SLUG" = actu4l-automation
+          test "$(gh api 'users/actu4l-automation%5Bbot%5D' --jq .id)" = "$BOT_ID"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          git config user.name 'actu4l-automation[bot]'
+          git config user.email "${BOT_ID}+actu4l-automation[bot]@users.noreply.github.com"
+          git add -- package.json index.ts
+          files=$(git diff --cached --name-only)
+          [[ "$files" == package.json || "$files" == $'index.ts\npackage.json' ]]
+          git commit -m "chore: update standalone extension to v$VERSION" -- package.json index.ts
+          gh auth setup-git
+          git push origin HEAD:refs/heads/main
 
   release:
     needs: [test, verify]
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     concurrency: publish-stable
