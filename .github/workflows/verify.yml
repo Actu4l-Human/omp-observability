@@ -165,5 +165,8 @@ jobs:
     uses: ./.github/workflows/notify-marketplace.yml
     with:
       tag: ${{ needs.release.outputs.tag }}
+    # The reusable job reads this key from its main-only automation environment.
+    secrets:
+      AUTOMATION_APP_PRIVATE_KEY: ${{ secrets.AUTOMATION_APP_PRIVATE_KEY }}
     permissions:
       contents: read
