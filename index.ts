@@ -87,7 +87,7 @@ export function parseSettings(source:string):ClientConfig {
   return cfg;
 }
 function emergency(base:Installation){return join(dirname(base.settingsFile),"DISABLED");}
-function readSmall(path:string,max=65536,singleLink=false){
+function readSmall(path:string,max=65536,singleLink=false,uid?:number){
   const st=statOrMissing(path);
   if(!st)return;
   if(!st.isFile()||st.size>max)throw Error();
@@ -95,6 +95,7 @@ function readSmall(path:string,max=65536,singleLink=false){
   try{
     const opened=fstatSync(fd);
     if(!opened.isFile()||opened.dev!==st.dev||opened.ino!==st.ino||opened.size>max||(singleLink&&opened.nlink!==1))throw Error();
+    if(uid!==undefined&&opened.uid!==uid)throw Error();
     const bytes=Buffer.allocUnsafe(opened.size+1);
     let offset=0;
     while(offset<bytes.length){
@@ -222,22 +223,82 @@ function spotlightResult(sp:Record<string,unknown>){
     "omp.spotlight.paired_plain_tokens":plain,"omp.spotlight.capped":num(sp.cappedTokens)===undefined?undefined:1,
     "omp.spotlight.out_tokens":outcome==="unchanged"?undefined:out}};
 }
-// Only the current host session can supply a root. Never open a path, URL, or
-// filename from tool arguments, tool output, a journal or another session.
-function spotlightSpill(ctx:ExtensionContext,sid:string|undefined,url:unknown){
-  if(!sid||typeof url!=="string"||!/^local:\/\/(?:0|[1-9]\d{0,9})\.log$/.test(url))return;
+// OMP rebinds extension factories for tasks. Its task sessions keep their own
+// journals but adopt the root's artifact manager and local protocol options.
+// Retain only host identity evidence across turns. A session file is a lookup
+// key, never a path to read. The registry is scoped to the actual manager object.
+type SpillSession={
+  file:string;sid:string;agent:string;depth:number;dir:string;scope:string;
+  local:NonNullable<ExtensionContext["localProtocolOptions"]>;
+  members:Map<string,SpillSession>;parent?:SpillSession;
+};
+const spillSessions=new WeakMap<object,Map<string,SpillSession>>();
+function linkSpills(ctx:ExtensionContext,sid:string|undefined,cfg:Settings):SpillSession|undefined{
+  try{
+    const m=ctx.sessionManager,local=ctx.localProtocolOptions,agent=hostId(ctx.agent?.id),depth=ctx.agent?.depth;
+    if(!sid||m.getSessionId()!==sid||!agent||!Number.isSafeInteger(depth)||!local)return;
+    const file=m.getSessionFile?.(),dir=m.getArtifactsDir?.(),owner=hostId(local.getSessionId?.());
+    if(!owner||!file||!dir||local.getArtifactsDir?.()!==dir)return;
+    const artifacts=m.getArtifactManager?.();
+    if(!artifacts||artifacts.sessionDir!==dir)return;
+    const scope=JSON.stringify([cfg.instance,cfg.project,cfg.settingsFile]);
+    let members=spillSessions.get(artifacts),parent:SpillSession|undefined;
+    if(ctx.agent.kind==="main"&&depth===0&&owner===sid&&file===dir+".jsonl"){
+      members=new Map<string,SpillSession>();
+      spillSessions.set(artifacts,members);
+    }else{
+      const ref=m.getHeader?.()?.parentSession;
+      if(ctx.agent.kind!=="sub"||!ref||!members||owner===sid)return;
+      parent=members.get(ref);
+      if(!parent||parent.agent!==ctx.agent.parentId||parent.depth+1!==depth||parent.sid===sid||
+         parent.local!==local||parent.dir!==dir||parent.scope!==scope||members.has(file))return;
+    }
+    const session={file,sid,agent,depth,dir,scope,local,members,parent};
+    members.set(file,session);
+    return session;
+  }catch{return;}
+}
+function unlinkSpills(session?:SpillSession){
+  if(session&&session.members.get(session.file)===session)session.members.delete(session.file);
+}
+function delegatedRoot(ctx:ExtensionContext,session:SpillSession|undefined,sid:string,dir:string,owner:unknown,root:string){
+  const m=ctx.sessionManager,artifacts=m.getArtifactManager?.();
+  if(!session?.parent||session.sid!==sid||session.dir!==dir||session.local!==ctx.localProtocolOptions||
+     !artifacts||artifacts.dir!==root||artifacts.sessionDir!==dir||spillSessions.get(artifacts)!==session.members||
+     ctx.agent.kind!=="sub"||ctx.agent.id!==session.agent||ctx.agent.depth!==session.depth||
+     ctx.agent.parentId!==session.parent.agent||m.getSessionFile?.()!==session.file||
+     m.getHeader?.()?.parentSession!==session.parent.file)return false;
+  // A switched, cleared or stopped ancestor revokes the whole branch.
+  let current=session;
+  while(current.members.get(current.file)===current){
+    if(!current.parent)return current.sid===owner;
+    current=current.parent;
+  }
+  return false;
+}
+type SpillResult={text?:string;reason?:"no_reference"|"invalid_reference"|"session_mismatch"|"unverified_delegation"|"artifact_unavailable"};
+function spotlightSpill(ctx:ExtensionContext,sid:string|undefined,url:unknown,session?:SpillSession):SpillResult{
+  if(url==null)return {reason:"no_reference"};
+  if(typeof url!=="string"||!/^local:\/\/(?:0|[1-9]\d{0,9})\.log$/.test(url))return {reason:"invalid_reference"};
   try{
     const manager=ctx.sessionManager,local=ctx.localProtocolOptions;
-    if(manager.getSessionId()!==sid||local?.getSessionId&&local.getSessionId()!==sid)return;
+    if(!sid||manager.getSessionId()!==sid)return {reason:"session_mismatch"};
     const dir=manager.getArtifactsDir?.()??local?.getArtifactsDir?.();
-    if(!dir||local?.getArtifactsDir&&local.getArtifactsDir()!==dir)return;
-    const candidate=join(directory(dir),"local");
-    const root=process.platform==="win32"&&candidate.length>=180
-      ?join(directory(join(tmpdir(),"omp-local")),sid.replace(/[^a-zA-Z0-9_.-]/g,"_")):candidate;
-    const path=join(directory(root),url.slice(8)),stat=lstatSync(path);
-    if(typeof process.getuid==="function"&&stat.uid!==process.getuid())return;
-    return readSmall(path,4*1024*1024,true);
-  }catch{return;}
+    if(!dir||local?.getArtifactsDir&&local.getArtifactsDir()!==dir)return {reason:"session_mismatch"};
+    const owner=local?.getSessionId?hostId(local.getSessionId()):sid;
+    if(!owner)return {reason:"session_mismatch"};
+    // A missing or child-local protocol ID cannot authorize a parent's directory.
+    const delegated=owner!==sid||!!session?.parent||
+      (ctx.agent?.kind==="sub"&&manager.getSessionFile?.()!==dir+".jsonl");
+    const candidate=join(dir,"local"),short=process.platform==="win32"&&candidate.length>=180;
+    const root=short?join(tmpdir(),"omp-local",owner.replace(/[^a-zA-Z0-9_.-]/g,"_")):candidate;
+    if(delegated&&!delegatedRoot(ctx,session,sid,dir,owner,root))return {reason:"unverified_delegation"};
+    directory(dir);
+    if(short)directory(join(tmpdir(),"omp-local"));
+    const path=join(directory(root),url.slice(8));
+    const text=readSmall(path,4*1024*1024,true,process.getuid?.());
+    return text===undefined?{reason:"artifact_unavailable"}:{text};
+  }catch{return {reason:"artifact_unavailable"};}
 }
 // OMP ranks each part of a multi-file read independently. Keep only its numeric
 // evidence and known score labels. Never serialize the request or a window path.
@@ -954,6 +1015,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   const journalSeen=new Set<string>();
   const approvals=new Map<string,number>();
   let spotlightSession:Record<string,unknown>|undefined;
+  let spillSession:SpillSession|undefined;
   let journalOffset=0,journalTail:string|undefined,journalReady=false;
   let sid:string|undefined,agentId:string|undefined,parentAgentId:string|undefined,entryId:string|undefined;
   let agentName:string|undefined,agentKind:string|undefined,agentDepth:number|undefined;
@@ -994,12 +1056,14 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
     let hidden:Set<string>|undefined;
     if(cfg.config?.spotlightContent===true){
       const original=objectFields(sp.original),held=shaped.outcome==="held_out"||shaped.outcome==="gated";
-      const raw=spotlightSpill(ctx,sid,original.url),candidate=held?spotlightSpill(ctx,sid,original.shapedUrl):undefined;
+      const before=spotlightSpill(ctx,sid,original.url,spillSession),raw=before.text;
+      const candidate=held?spotlightSpill(ctx,sid,original.shapedUrl,spillSession).text:undefined;
       const plain=shaped.outcome==="unchanged"||held;
       const source=raw!==undefined?"original":plain?"plain":"unavailable";
       const pair=start("spotlight.compare","CHAIN",parent);
       const a=fields.get(pair)!;
       Object.assign(a,shaped.span,dims,{"omp.spotlight.source":source});
+      if(source==="unavailable"&&before.reason)a["omp.spotlight.original_missing_reason"]=before.reason;
       addText(pair,"input.value",raw??(plain?visible:undefined));
       addText(pair,"output.value",visible);
       addText(pair,"omp.spotlight.candidate",candidate);
@@ -1215,6 +1279,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
     clearRequest();toolParents.clear();
   }
   function discardStream(){
+    unlinkSpills(spillSession);spillSession=undefined;
     follow.clear();seenTools.clear();rankParents.clear();lastSystem=undefined;systemChanged=undefined;stats=runStats();
     spotlightSession=undefined;approvals.clear();
     unlinkParent();tools.clear();toolParents.clear();run=turn=llm=compact=retry=undefined;prompt=system="";
@@ -1250,6 +1315,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   });
   listen("agent_start",(e,ctx)=>{
     if(run)return; // Automatic continuations can emit another start.
+    if(cfg.config?.spotlightContent===true)spillSession??=linkSpills(ctx,sid,cfg);
     const parent=parentAgentId&&parentAgentId===primary.agentId?primary.run:
       parentAgentId&&parentRef?activeParents.get(JSON.stringify([instance,project,parentRef,parentAgentId])):undefined;
     run=start("agent.run","AGENT",parent,false,e);
@@ -1632,7 +1698,8 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   function openChild(id:string,ctx:ExtensionContext){
     if(!active()||!allowed(ctx,cfg))return;
     if(children.size>=256&&!children.has(id)){dropped++;alert("too many active subagents");return;}
-    children.get(id)?.close("aborted",true);
+    const old=children.get(id);
+    if(old){old.close("aborted",true);old.discard();}
     const child=makeStream();child.identify(ctx);child.journal(ctx,true);children.set(id,child);return child;
   }
   function closeSession(){
@@ -1641,7 +1708,8 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
       for(const c of children.values())c.close("aborted",true);
       primary.close("aborted",true);
     }
-    children.clear();primary=makeStream();probeId=lastProbe="";lastTrace="-";advisorToolEvents=0;
+    for(const c of children.values())c.discard();
+    primary.discard();children.clear();primary=makeStream();probeId=lastProbe="";lastTrace="-";advisorToolEvents=0;
   }
   async function change(_event:unknown,ctx:ExtensionContext){
     const child=childId(ctx);
@@ -1698,7 +1766,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
     if(child){
       const stream=children.get(child);
       if(stream&&active()){stream.journal(ctx);stream.close("aborted",true);}
-      children.delete(child);return;
+      stream?.discard();children.delete(child);return;
     }
     clearInterval(timer);
     if(ctx&&active())primary.journal(ctx);
