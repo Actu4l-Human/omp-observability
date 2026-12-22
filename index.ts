@@ -198,7 +198,8 @@ function attributesForIds(ids:Record<string,string|undefined>):Attr{
   for(const [key,value] of Object.entries(ids))if(value!==undefined)result[key]=value;
   return result;
 }
-const journalKinds:Record<string,true>={model_usage:true,"spotlight:shape":true,"spotlight:find":true,
+const nonzeroExit=(code:unknown):code is number=>typeof code==="number"&&Number.isSafeInteger(code)&&code>0&&code<=255;
+const journalKinds:Record<string,true>={model_usage:true,"spotlight:shape":true,"spotlight:find":true,"shake-delta-v1":true,"async-result":true,
   tool_approval_requested:true,tool_approval_resolved:true,model_change:true,thinking_level_change:true};
 function spotlightResult(sp:Record<string,unknown>){
   const plain=num(sp.plainTokens),out=num(sp.outTokens);
@@ -228,7 +229,7 @@ function spotlightResult(sp:Record<string,unknown>){
 // Retain only host identity evidence across turns. A session file is a lookup
 // key, never a path to read. The registry is scoped to the actual manager object.
 type SpillSession={
-  file:string;sid:string;agent:string;depth:number;dir:string;scope:string;owner:string;
+  file:string;sid:string;agent:string;depth:number;dir:string;scope:string;owner:string;project:string;
   activeRun?:Pick<Span,"traceId"|"spanId">;
   local:NonNullable<ExtensionContext["localProtocolOptions"]>;
   members:Map<string,SpillSession>;parent?:SpillSession;
@@ -250,31 +251,48 @@ function spillRegistry():SpillRegistry|undefined{
      Object.getPrototypeOf(d.value)!==WeakMap.prototype||!Object.isFrozen(d.value)||Reflect.ownKeys(d.value).length)return;
   return d.value as SpillRegistry;
 }
-function linkSpills(ctx:ExtensionContext,sid:string|undefined,cfg:Settings):SpillSession|undefined{
+function liveBranch(session:SpillSession){
+  let current=session;
+  while(current.members.get(current.file)===current){
+    if(!current.parent)return current.sid===session.owner;
+    current=current.parent;
+  }
+  return false;
+}
+// Verify the live OMP task before selecting a route. Do not register a child
+// until capture is active, and repeat the proof at registration and on reads.
+function spillLink(ctx:ExtensionContext,scope:string){
   try{
     const m=ctx.sessionManager,local=ctx.localProtocolOptions,agent=hostId(ctx.agent?.id),depth=ctx.agent?.depth;
-    if(!sid||m.getSessionId()!==sid||!agent||!Number.isSafeInteger(depth)||!local)return;
+    const sid=hostId(m.getSessionId());
+    if(!sid||!agent||!Number.isSafeInteger(depth)||!local)return;
     const file=m.getSessionFile?.(),dir=m.getArtifactsDir?.(),owner=hostId(local.getSessionId?.());
     if(!owner||!file||!dir||local.getArtifactsDir?.()!==dir)return;
     const artifacts=m.getArtifactManager?.();
     if(!artifacts||artifacts.sessionDir!==dir)return;
     const spillSessions=spillRegistry();if(!spillSessions)return;
-    const scope=JSON.stringify([cfg.instance,cfg.project,cfg.settingsFile,cfg.revision,cfg.identity.user,cfg.identity.device]);
     let members=spillSessions.get(artifacts),parent:SpillSession|undefined;
     if(ctx.agent.kind==="main"&&depth===0&&owner===sid&&file===dir+".jsonl"){
       members=new Map<string,SpillSession>();
-      spillSessions.set(artifacts,members);
     }else{
-      const ref=m.getHeader?.()?.parentSession;
-      if(ctx.agent.kind!=="sub"||!ref||!members||owner===sid)return;
+      const header=m.getHeader?.(),ref=header?.parentSession;
+      if(ctx.agent.kind!=="sub"||header?.forkTrigger!=="task"||!ref||!members||owner===sid)return;
       parent=members.get(ref);
       if(!parent||parent.owner!==owner||parent.agent!==ctx.agent.parentId||parent.depth+1!==depth||parent.sid===sid||
-         parent.local!==local||parent.dir!==dir||parent.scope!==scope||members.has(file))return;
+         parent.local!==local||parent.dir!==dir||parent.scope!==scope||members.has(file)||!liveBranch(parent))return;
     }
-    const session={file,sid,agent,depth,dir,scope,owner,local,members,parent};
-    members.set(file,session);
-    return session;
+    return {artifacts,spillSessions,proof:{file,sid,agent,depth,dir,scope,owner,local,members,parent}};
   }catch{return;}
+}
+function linkSpills(ctx:ExtensionContext,sid:string|undefined,scope:string,project:string):SpillSession|undefined{
+  const link=spillLink(ctx,scope);
+  if(!link||link.proof.sid!==sid)return;
+  const {proof,spillSessions,artifacts}=link;
+  if(proof.parent&&proof.parent.project!==project)return;
+  const session={...proof,project};
+  if(!proof.parent)spillSessions.set(artifacts,session.members);
+  session.members.set(session.file,session);
+  return session;
 }
 function unlinkSpills(session?:SpillSession){
   if(session&&session.members.get(session.file)===session)session.members.delete(session.file);
@@ -285,14 +303,9 @@ function delegatedRoot(ctx:ExtensionContext,session:SpillSession|undefined,sid:s
      !artifacts||artifacts.dir!==root||artifacts.sessionDir!==dir||spillRegistry()?.get(artifacts)!==session.members||
      ctx.agent.kind!=="sub"||ctx.agent.id!==session.agent||ctx.agent.depth!==session.depth||
      ctx.agent.parentId!==session.parent.agent||m.getSessionFile?.()!==session.file||
-     m.getHeader?.()?.parentSession!==session.parent.file)return false;
+     m.getHeader?.()?.parentSession!==session.parent.file||m.getHeader?.()?.forkTrigger!=="task")return false;
   // A switched, cleared or stopped ancestor revokes the whole branch.
-  let current=session;
-  while(current.members.get(current.file)===current){
-    if(!current.parent)return current.sid===owner;
-    current=current.parent;
-  }
-  return false;
+  return liveBranch(session);
 }
 type SpillResult={text?:string;reason?:"no_reference"|"invalid_reference"|"session_mismatch"|"unverified_delegation"|"artifact_unavailable"};
 function comparisonOwner(ctx:ExtensionContext,sid:string|undefined,session?:SpillSession):{
@@ -933,6 +946,10 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   }
   // Only fixed routing labels and the validated client ID are allowed here.
   // Credential-independent by construction. All dynamic content still uses attrs().
+  // The cwd and its derived label can differ in an isolated worktree. The
+  // complete opt-in policy, destination and effective identity must match.
+  const spillScope=digest(JSON.stringify([instance,origin,cfg.settingsFile,cfg.home,cfg.controlDir,
+    cfg.windows,cfg.revision,identity.user,identity.device,cfg.config,cfg.source]));
   let project=cfg.project;
   const service="omp",projectAttribute={stringValue:project};
   // Use only the OMP release number. A build suffix can contain a private identifier.
@@ -1220,6 +1237,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   const approvals=new Map<string,number>();
   let spotlightSession:Record<string,unknown>|undefined;
   let spillSession:SpillSession|undefined;
+  let taskRoute:"matched"|"inherited"|"unreported"="unreported";
   let journalOffset=0,journalTail:string|undefined,journalReady=false;
   let idleManager:WeakRef<ExtensionContext["sessionManager"]>|undefined;
   let sid:string|undefined,agentId:string|undefined,parentAgentId:string|undefined,entryId:string|undefined;
@@ -1277,7 +1295,9 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
       const source=display?"read_display":raw?"original":plain?"plain":"unavailable";
       const pair=start("spotlight.compare","CHAIN",parent);
       const a=fields.get(pair)!;
-      Object.assign(a,shaped.span,dims,{"omp.spotlight.source":source});
+      const delegation=agentKind!=="sub"?"direct":
+        !spillSession?.parent||"reason" in comparisonOwner(ctx,sid,spillSession)?"unverified":taskRoute;
+      Object.assign(a,shaped.span,dims,{"omp.spotlight.source":source,"omp.spotlight.delegation":delegation});
       const notice=deliveryNotice(name,details,sp,visible)??columnNotice(name,details,sp,visible,before.text);
       if(notice)a["omp.spotlight.delivery_notice"]=notice;
       if(!raw&&(held||shaped.outcome==="applied"))a["omp.spotlight.original_missing_reason"]=before.reason??"empty_artifact";
@@ -1299,7 +1319,8 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
       if(lines!==undefined)a["omp.spotlight.lines"]=lines;
       const quality=finish(pair)??captureQuality(a,true);
       recordMetrics({"omp.spotlight.comparisons":1},parent.startTimeUnixNano,{...dims,...quality,
-        "omp.agent.role":agentKind==="sub"?"sub":"main","omp.spotlight.source":source},parent.traceId);
+        "omp.agent.role":agentKind==="sub"?"sub":"main","omp.spotlight.source":source,
+        "omp.spotlight.delegation":delegation},parent.traceId);
     }
     if(path&&name==="read"&&follow.size<32&&(shaped.outcome==="applied"||shaped.outcome==="held_out")){
       // Snapshot just the parent reference before finish() attaches encoded content.
@@ -1336,6 +1357,13 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
     entryId=readEntry(ctx);
     agentId=hostId(ctx.agent?.id);parentAgentId=hostId(ctx.agent?.parentId);
     agentKind=label(ctx.agent?.kind);agentName=hostId(ctx.agent?.name);agentDepth=num(ctx.agent?.depth);
+    // Shared bindings retain the parent's cfg.cwd. Compare each task's own
+    // directory with the effective route without mutating the shared resource.
+    taskRoute="unreported";
+    if(agentKind==="sub"&&cfg.config?.spotlightContent&&ctx.cwd)try{
+      const local=validationDirectory(canon(ctx.cwd),cfg)?cfg.config.validationProject:cfg.config.project;
+      taskRoute=project===local?"matched":"inherited";
+    }catch{ /* A missing worktree gives no routing evidence. */ }
     try{
       parentRef=ctx.sessionManager?.getHeader?.()?.parentSession;
       sessionFile=ctx.sessionManager?.getSessionFile?.();
@@ -1362,8 +1390,37 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   function observeEntry(kind:string,raw:Record<string,unknown>){
     const d=objectFields(raw.data),at=isoTime(raw.timestamp),started=Number.isFinite(at)?String(BigInt(at)*1000000n):now(),trace=run?.traceId;
     const emit=(values:Record<string,number|undefined>,dims:Attr)=>recordMetrics(values,started,dims,trace);
-    if(kind==="spotlight:shape"){
-      const r=objectFields(d.spotlight),calls=num(r.calls)??0,failures=num(r.failures)??0;
+    if(kind==="async-result"){
+      // The foreground tool may have succeeded at starting a job that later
+      // failed. Count delivered results without retaining job IDs or text.
+      const jobs=objectFields(raw.details).jobs;
+      if(raw.type!=="custom_message"||!Array.isArray(jobs))return;
+      const counts={completed:0,cancelled:0,failed:0,nonzero:0};
+      for(const job of jobs){
+        const {type,status,exitCode}=objectFields(job);
+        if(type!=="bash")continue;
+        if(status==="completed"||status==="cancelled")counts[status]++;
+        else if(status==="failed")counts[nonzeroExit(exitCode)?"nonzero":"failed"]++;
+      }
+      for(const [key,n] of Object.entries(counts)){
+        if(!n)continue;
+        const outcome=key==="nonzero"?"failed":key;
+        emit({"omp.bash.background_results":n},{"omp.job.outcome":outcome,
+          ...(outcome==="failed"?{"omp.tool.failure_cause":key==="nonzero"?"nonzero_exit":"unknown"}:{})});
+      }
+    }else if(kind==="shake-delta-v1"){
+      // 19.8.10 journals history rewrites independently of auto-compaction.
+      // Do not walk the edits. They may contain sensitive replacement text.
+      if(raw.type!=="custom"||!Array.isArray(d.ops)||!Number.isSafeInteger(d.at))return;
+      const m=objectFields(d.marker),method=m.method,trigger=m.trigger;
+      const action=method==="shake"||method==="spotlight"?method:"unknown";
+      const cause=trigger==="idle-timer"||trigger==="cold-resume"||trigger==="model-switch"||trigger==="shake"?trigger:"unknown";
+      emit({"omp.compaction.delta.passes":1,"omp.compaction.delta.edits":d.ops.length,
+        "omp.compaction.delta.freed_tokens":Number.isSafeInteger(m.tokensFreed)?num(m.tokensFreed):undefined},
+        {"omp.compaction.action":action,"omp.compaction.trigger":cause});
+    }else if(kind==="spotlight:shape"){
+      const r=objectFields(d.spotlight),calls=num(r.calls)??0;
+      const failures=Number.isSafeInteger(r.failures)?num(r.failures)??0:0;
       const dims={"gen_ai.tool.name":label(d.tool)??"unknown","omp.spotlight.use":"shape"};
       const call=toolId(d.toolCallId),parent=call?rankParents.get(call)??tools.get(call)?.span:undefined;
       if(call&&parent){
@@ -1385,14 +1442,18 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
       if(!calls&&!failures)return;
       emit({"omp.spotlight.rank.calls":calls,"omp.spotlight.rank.tokens":num(r.tokens),
         "omp.spotlight.rank.cost_usd":num(r.costUsd),"omp.spotlight.rank.duration_ms":num(r.ms)},dims);
-      let reported=false;
+      // A service can return arbitrary codes. Keep the SDK total even if the
+      // breakdown is missing, truncated or internally inconsistent.
+      let remaining=failures;
       for(const [cause,value] of Object.entries(objectFields(r.failureCauses)).slice(0,8)){
+        if(!remaining)break;
         const count=num(value);
-        if(!count)continue;
-        emit({"omp.spotlight.rank.failures":count},{...dims,"omp.spotlight.failure_cause":label(cause)??"other"});
-        reported=true;
+        if(!count||!Number.isSafeInteger(count)||count>remaining)continue;
+        const known=/^(?:timeout|no_credential|transport|bad_reply|rate_limited|policy|payload_too_large|waitlisted|forbidden|http_[45]\d{2})$/.test(cause);
+        emit({"omp.spotlight.rank.failures":count},{...dims,"omp.spotlight.failure_cause":known?cause:"other"});
+        remaining-=count;
       }
-      if(!reported&&failures)emit({"omp.spotlight.rank.failures":failures},{...dims,"omp.spotlight.failure_cause":"unknown"});
+      if(remaining)emit({"omp.spotlight.rank.failures":remaining},{...dims,"omp.spotlight.failure_cause":"unknown"});
     }else if(kind==="spotlight:find"){
       const dims={"gen_ai.tool.name":"find","omp.spotlight.use":"find"};
       emit({"omp.spotlight.rank.calls":1,"omp.spotlight.rank.tokens":num(d.spotlightTokens),
@@ -1440,7 +1501,8 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
       }
       for(;journalOffset<entries.length;journalOffset++){
         const item=entries[journalOffset],raw=objectFields(item);
-        const kind=raw.type==="custom"?raw.customType:raw.type;
+        const asyncResult=raw.type==="custom_message"&&raw.customType==="async-result";
+        const kind=raw.type==="custom"||asyncResult?raw.customType:raw.type;
         if(kind==="spotlight:session"){if(!baseline)spotlightSession=objectFields(raw.data);continue;}
         if(typeof kind!=="string"||!Object.hasOwn(journalKinds,kind)||journalSeen.has(item.id))continue;
         journalSeen.add(item.id);
@@ -1544,7 +1606,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   });
   listen("agent_start",(e,ctx)=>{
     if(run)return; // Automatic continuations can emit another start.
-    if(cfg.config?.spotlightContent===true)spillSession??=linkSpills(ctx,sid,cfg);
+    if(cfg.config?.spotlightContent===true)spillSession??=linkSpills(ctx,sid,spillScope,project);
     const parent=parentAgentId&&parentAgentId===primary.agentId?primary.run:
       parentAgentId&&parentRef?activeParents.get(JSON.stringify([instance,project,parentRef,parentAgentId])):undefined;
     run=start("agent.run","AGENT",parent??spillSession?.parent?.activeRun,false,e);
@@ -1775,7 +1837,15 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
     const visible=readText(e.result)||readText(result.output)||readText(objectFields(result.error).message);
     const details=objectFields(result.details),sp=objectFields(details.spotlight),shaped=spotlightResult(sp);
     const failed=!!(e.isError||result.isError);
-    if(failed)stats.failed++;
+    const failure:Attr={};
+    const bash=name==="bash"&&entry.name===name,job=objectFields(details.async);
+    const background=bash&&!failed&&job.type==="bash"&&job.state==="running";
+    if(failed){
+      stats.failed++;
+      const code=details.exitCode,nonzero=bash&&nonzeroExit(code);
+      failure["omp.tool.failure_cause"]=bash&&details.timedOut===true?"timeout":nonzero?"nonzero_exit":"unknown";
+      if(nonzero)fields.get(s)!["omp.tool.exit_code"]=code;
+    }
     if(entry.path&&!failed){
       const previous=follow.get(entry.path);
       if(previous){follow.delete(entry.path);finishFollow(previous,visible);}
@@ -1790,9 +1860,10 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
     }
     addText(s,"output.value",visible);
     const duration=Math.max(0,Date.now()-Number(BigInt(s.startTimeUnixNano)/1000000n));
-    recordMetrics({"omp.tools":1,"omp.tools.failed":failed?1:undefined,"omp.tool.duration_ms":duration},
-      s.startTimeUnixNano,{"gen_ai.tool.name":name},s.traceId);
-    finish(s,{"tool.name":name,"gen_ai.operation.name":"execute_tool","gen_ai.tool.name":name,"omp.tool.duration_ms":duration},failed);
+    recordMetrics({"omp.tools":1,"omp.tools.failed":failed?1:undefined,"omp.tool.duration_ms":duration,
+      "omp.bash.background_launches":background?1:undefined},
+      s.startTimeUnixNano,{"gen_ai.tool.name":name,...failure},s.traceId);
+    finish(s,{"tool.name":name,"gen_ai.operation.name":"execute_tool","gen_ai.tool.name":name,"omp.tool.duration_ms":duration,...failure},failed);
   });
   listen("turn_end",()=>{finish(turn);turn=undefined;});
   function contextTokens(ctx:ExtensionContext){
@@ -1848,11 +1919,23 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
     if(!compact){measureCompact(c,ctx);recordMetrics({"omp.compactions":1},c.startTimeUnixNano,{},c.traceId);finish(c);}
   });
   listen("auto_compaction_end",(e,ctx)=>{
-    const failed=!!(e.aborted||e.errorMessage);
-    if(compact&&!failed&&!e.skipped){compactSizes(compact,e.result);measureCompact(compact,ctx);}
-    if(!e.skipped)recordMetrics({"omp.compactions":1},compact?.startTimeUnixNano??now(),{},compact?.traceId);
-    addText(compact,"omp.error",e.errorMessage);
-    finish(compact,{"omp.compaction.retry":!!e.willRetry,"omp.compaction.skipped":!!e.skipped},failed);compact=undefined;
+    // OMP puts both informational fallback notices and failures in errorMessage.
+    // Recognize only the exact benign cases. Preserve unfamiliar errors.
+    const action=label(e.action)??"unknown",elision=action==="shake"||action==="spotlight";
+    const message=e.errorMessage;
+    const empty=e.skipped&&((elision&&message==="Auto-"+action+" found nothing eligible to drop; trying the next preferred compaction method.")||
+      (action==="smolscan"&&message==="Auto-smolscan found fewer than 2 turns to compact; trying the next method."));
+    const partial=!e.skipped&&elision&&message?.startsWith("Auto-"+action+" ")&&
+      /^Auto-(?:shake|spotlight) reclaimed ~[0-9]+ tokens but context is still above the threshold; trying the next preferred compaction method\.$/.test(message);
+    const outcome=e.aborted?"aborted":partial?"partial":message&&!empty?"failed":e.skipped?"skipped":"completed";
+    const failed=outcome==="failed"||outcome==="aborted";
+    if(compact&&outcome==="completed"){compactSizes(compact,e.result);measureCompact(compact,ctx);}
+    const dims={"omp.compaction.action":action,"omp.compaction.outcome":outcome};
+    recordMetrics({"omp.compaction.attempts":1,"omp.compactions":e.skipped?undefined:1},
+      compact?.startTimeUnixNano??now(),dims,compact?.traceId);
+    if(failed)addText(compact,"omp.error",message);
+    finish(compact,{"omp.compaction.outcome":outcome,"omp.compaction.retry":!!e.willRetry,
+      "omp.compaction.skipped":!!e.skipped},failed);compact=undefined;
   });
   listen("auto_retry_start",e=>{
     stats.retries++;
@@ -1968,13 +2051,16 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
       let root:string;
       try{root=canon(ctx.cwd);}catch{stop("working directory unavailable");return;}
       const test=validationDirectory(root,cfg);
-      const next=test?cfg.config.validationProject:cfg.config.project;
+      const local=test?cfg.config.validationProject:cfg.config.project;
+      const parent=ctx.agent?.kind==="sub"&&cfg.config.spotlightContent===true&&cfg.enabled&&allowed(ctx,cfg)
+        ?spillLink(ctx,spillScope)?.proof.parent:undefined;
+      const next=parent?.project??local;
       if(project!==next){
         await drain();
         if(queue.length||flight||pending.size)discard();
         project=projectAttribute.stringValue=next;lastPulse=undefined;
       }
-      cfg={...cfg,cwd:root,project,reason:cfg.enabled?(test?"validation":"default"):cfg.reason};
+      cfg={...cfg,cwd:root,project,reason:cfg.enabled?(next!==local?"delegated":test?"validation":"default"):cfg.reason};
     }
     primary.identify(ctx);
     if(active())primary.journal(ctx,true);else await enable(ctx);
