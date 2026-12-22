@@ -15,7 +15,7 @@ type Observation=(event:ExtensionEvent,ctx:ExtensionContext)=>void;
 type AgentStream={
   parallel:(count:number)=>void;
   handlers:Record<string,Observation>;identify:(ctx:ExtensionContext)=>void;close:(status:CaptureStatus|"unknown",incomplete?:boolean)=>void;
-  journal:(ctx:ExtensionContext,baseline?:boolean)=>void;
+  journal:(ctx:ExtensionContext,baseline?:boolean)=>void;pollIdle:()=>void;
   discard:()=>void;recent:string[];readonly agentId?:string;readonly agentKind?:string;readonly run?:Span;readonly sid?:string;
   readonly usage:Record<string,number>;readonly runCount:number;readonly lastRequest?:UsageEvent;
 };
@@ -228,11 +228,28 @@ function spotlightResult(sp:Record<string,unknown>){
 // Retain only host identity evidence across turns. A session file is a lookup
 // key, never a path to read. The registry is scoped to the actual manager object.
 type SpillSession={
-  file:string;sid:string;agent:string;depth:number;dir:string;scope:string;
+  file:string;sid:string;agent:string;depth:number;dir:string;scope:string;owner:string;
+  activeRun?:Pick<Span,"traceId"|"spanId">;
   local:NonNullable<ExtensionContext["localProtocolOptions"]>;
   members:Map<string,SpillSession>;parent?:SpillSession;
 };
-const spillSessions=new WeakMap<object,Map<string,SpillSession>>();
+// Isolated worktrees re-import the extension, even within one OMP process.
+// Only a host-owned artifact manager can address a registration. Keep the
+// rendezvous non-enumerable, scoped to this build and free of span content.
+// A conflicting or unavailable global slot must never authorize a spill.
+type SpillRegistry=WeakMap<object,Map<string,SpillSession>>;
+function spillRegistry():SpillRegistry|undefined{
+  const slot=Symbol.for("@actu4l-human/omp-observability/spills/"+version);
+  const d=Object.getOwnPropertyDescriptor(globalThis,slot);
+  if(!d){
+    const registry:SpillRegistry=Object.freeze(new WeakMap<object,Map<string,SpillSession>>());
+    Object.defineProperty(globalThis,slot,{value:registry});
+    return registry;
+  }
+  if(d.configurable||d.writable||d.enumerable||!(d.value instanceof WeakMap)||
+     Object.getPrototypeOf(d.value)!==WeakMap.prototype||!Object.isFrozen(d.value)||Reflect.ownKeys(d.value).length)return;
+  return d.value as SpillRegistry;
+}
 function linkSpills(ctx:ExtensionContext,sid:string|undefined,cfg:Settings):SpillSession|undefined{
   try{
     const m=ctx.sessionManager,local=ctx.localProtocolOptions,agent=hostId(ctx.agent?.id),depth=ctx.agent?.depth;
@@ -241,7 +258,8 @@ function linkSpills(ctx:ExtensionContext,sid:string|undefined,cfg:Settings):Spil
     if(!owner||!file||!dir||local.getArtifactsDir?.()!==dir)return;
     const artifacts=m.getArtifactManager?.();
     if(!artifacts||artifacts.sessionDir!==dir)return;
-    const scope=JSON.stringify([cfg.instance,cfg.project,cfg.settingsFile]);
+    const spillSessions=spillRegistry();if(!spillSessions)return;
+    const scope=JSON.stringify([cfg.instance,cfg.project,cfg.settingsFile,cfg.revision,cfg.identity.user,cfg.identity.device]);
     let members=spillSessions.get(artifacts),parent:SpillSession|undefined;
     if(ctx.agent.kind==="main"&&depth===0&&owner===sid&&file===dir+".jsonl"){
       members=new Map<string,SpillSession>();
@@ -250,10 +268,10 @@ function linkSpills(ctx:ExtensionContext,sid:string|undefined,cfg:Settings):Spil
       const ref=m.getHeader?.()?.parentSession;
       if(ctx.agent.kind!=="sub"||!ref||!members||owner===sid)return;
       parent=members.get(ref);
-      if(!parent||parent.agent!==ctx.agent.parentId||parent.depth+1!==depth||parent.sid===sid||
+      if(!parent||parent.owner!==owner||parent.agent!==ctx.agent.parentId||parent.depth+1!==depth||parent.sid===sid||
          parent.local!==local||parent.dir!==dir||parent.scope!==scope||members.has(file))return;
     }
-    const session={file,sid,agent,depth,dir,scope,local,members,parent};
+    const session={file,sid,agent,depth,dir,scope,owner,local,members,parent};
     members.set(file,session);
     return session;
   }catch{return;}
@@ -263,8 +281,8 @@ function unlinkSpills(session?:SpillSession){
 }
 function delegatedRoot(ctx:ExtensionContext,session:SpillSession|undefined,sid:string,dir:string,owner:unknown,root:string){
   const m=ctx.sessionManager,artifacts=m.getArtifactManager?.();
-  if(!session?.parent||session.sid!==sid||session.dir!==dir||session.local!==ctx.localProtocolOptions||
-     !artifacts||artifacts.dir!==root||artifacts.sessionDir!==dir||spillSessions.get(artifacts)!==session.members||
+  if(!session?.parent||session.owner!==owner||session.sid!==sid||session.dir!==dir||session.local!==ctx.localProtocolOptions||
+     !artifacts||artifacts.dir!==root||artifacts.sessionDir!==dir||spillRegistry()?.get(artifacts)!==session.members||
      ctx.agent.kind!=="sub"||ctx.agent.id!==session.agent||ctx.agent.depth!==session.depth||
      ctx.agent.parentId!==session.parent.agent||m.getSessionFile?.()!==session.file||
      m.getHeader?.()?.parentSession!==session.parent.file)return false;
@@ -299,6 +317,27 @@ function spotlightSpill(ctx:ExtensionContext,sid:string|undefined,url:unknown,se
     const text=readSmall(path,4*1024*1024,true,process.getuid?.());
     return text===undefined?{reason:"artifact_unavailable"}:{text};
   }catch{return {reason:"artifact_unavailable"};}
+}
+// Measure the encoded pair, including any truncation to fit the wire. These
+// bounded labels describe what the client queued, not an acknowledgement from
+// Phoenix. Never put content, identifiers or artifact references in metrics.
+function captureQuality(a:Attr,bufferFull=false):Attr{
+  const outcome=a["omp.spotlight.outcome"],held=outcome==="held_out";
+  if(!held&&outcome!=="applied")return {};
+  const status=(key:string,length:string,missing?:string)=>{
+    if(missing&&a[missing])return String(a[missing]);
+    if(a["omp.clipped."+key])return "clipped";
+    const text=a[key],expected=num(a["omp.spotlight."+length]);
+    if(typeof text!=="string"||!text.length)return "empty";
+    if(text.length!==a["omp.original_units."+key])return "clipped";
+    return expected!==undefined&&expected!==text.length?"length_mismatch":"ok";
+  };
+  const original=status("input.value","inChars","omp.spotlight.original_missing_reason");
+  const delivery=bufferFull?"buffer_full":status("output.value",held?"plainChars":"outChars");
+  const candidate=held?status("omp.spotlight.candidate","outChars","omp.spotlight.candidate_missing_reason"):"not_applicable";
+  const full=original==="ok"&&delivery==="ok"&&(!held||candidate==="ok");
+  return {"omp.spotlight.capture":full?"full":"incomplete","omp.spotlight.original_status":original,
+    "omp.spotlight.delivery_status":delivery,"omp.spotlight.candidate_status":candidate};
 }
 // OMP ranks each part of a multi-file read independently. Keep only its numeric
 // evidence and known score labels. Never serialize the request or a window path.
@@ -658,7 +697,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
       String(process.hrtime.bigint()),++serial])).digest("hex").slice(0,length);
   }
   type LaneIdentity={sid?:string;entryId?:string;agentId?:string;agentName?:string;agentKind?:string;parentAgentId?:string;agentDepth?:number};
-  function newSpan(identityFields:LaneIdentity,name:string,kind:string,parent?:Span,client=false,event?:object):Span{
+  function newSpan(identityFields:LaneIdentity,name:string,kind:string,parent?:Pick<Span,"traceId"|"spanId">,client=false,event?:object):Span{
     const {sid,entryId,agentId,agentName,agentKind,parentAgentId,agentDepth}=identityFields;
     const nativeTrace=event&&"traceId" in event?event.traceId:undefined;
     const nativeSpan=event&&"spanId" in event?event.spanId:undefined;
@@ -720,7 +759,11 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
     if(!s||!fields.has(s))return;
     s.endTimeUnixNano??=now();s.status??={code:failed?2:1};
     const data:Attr={...fields.get(s),...extra};fields.delete(s);
-    const encode=()=>{s.attributes=attrs(data);return JSON.stringify(s);};
+    let quality:Attr|undefined;
+    const encode=()=>{
+      if(s.name==="spotlight.compare"){quality=captureQuality(data);Object.assign(data,quality);}
+      s.attributes=attrs(data);return JSON.stringify(s);
+    };
     let wire=encode(), bytes=Buffer.byteLength(wire)+1;
     // Bound the final UTF-8 wire size even for heavily escaped strings.
     while(bytes>512000){
@@ -735,6 +778,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
     if(bytes>512000||queued+bytes>8388608||queue.length>=512){dropped++;alert("span buffer full");return;}
     queue.push({wire,bytes});queued+=bytes;
     if(queued>256000||queue.length>=32)void flush();
+    return quality;
   }
   // Only fixed routing labels and the validated client ID are allowed here.
   // Credential-independent by construction. All dynamic content still uses attrs().
@@ -910,7 +954,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
       await flight;
     }
   }
-  let maintenanceAt=0,reportedDropped=0,reportedUnconfirmed=0;
+  let maintenanceAt=0,reportedDropped=0,reportedUnconfirmed=0,lastPulse:number|undefined;
   const usageMaintenance:UsageMaintenance={};
   function maintain(force=false){
     if(!cfg.settingsFile||(!force&&Date.now()-maintenanceAt<60000))return;
@@ -922,10 +966,19 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   const timer=setInterval(()=>{
     if(!active())return;
     void flush();maintain();
+    // OMP can append recap and refresh usage after the last agent_end.
+    // Poll only the current, idle journal. Do not keep a retired context alive.
+    const stamp=Date.now();
+    const due=lastPulse===undefined||stamp<lastPulse||stamp-lastPulse>=60000;
     const lost=dropped+metricDrops,unconfirmed=uncertain.traces+uncertain.metrics;
-    if(pending.size<8&&(lost!==reportedDropped||unconfirmed!==reportedUnconfirmed)){
+    if(pending.size<8&&(due||lost!==reportedDropped||unconfirmed!==reportedUnconfirmed)){
       reportedDropped=lost;reportedUnconfirmed=unconfirmed;
-      recordMetrics({"omp.export.dropped":lost,"omp.export.unconfirmed":unconfirmed},now());
+      if(due)lastPulse=stamp;
+      // The listener gauge attests registration only. It says nothing about
+      // the host's warming settings, provider eligibility or decisions.
+      recordMetrics({"omp.export.dropped":lost,"omp.export.unconfirmed":unconfirmed,
+        "omp.export.cache_listener":1},now());
+      if(due&&!primary.run)primary.pollIdle();
     }
   },1500);timer.unref?.();
   function sessionTotals(ctx:ExtensionContext){
@@ -988,7 +1041,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
       if(rev!==generation||paused)return;
       if(!/^[0-9a-f]{64}$/.test(key)||!allowed(ctx,cfg))throw Error();
       const why=denial(cfg);if(why){stop(why);return;}
-      token=key;primary.identify(ctx);enabled=true;reasonOff="";
+      token=key;primary.identify(ctx);enabled=true;reasonOff="";lastPulse=undefined;
       if(!active())return;
       primary.journal(ctx,true);
       indicator();maintain(true);
@@ -1017,6 +1070,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   let spotlightSession:Record<string,unknown>|undefined;
   let spillSession:SpillSession|undefined;
   let journalOffset=0,journalTail:string|undefined,journalReady=false;
+  let idleManager:WeakRef<ExtensionContext["sessionManager"]>|undefined;
   let sid:string|undefined,agentId:string|undefined,parentAgentId:string|undefined,entryId:string|undefined;
   let agentName:string|undefined,agentKind:string|undefined,agentDepth:number|undefined;
   let run:Span|undefined,turn:Span|undefined,llm:Span|undefined,compact:Span|undefined,retry:Span|undefined;
@@ -1057,16 +1111,18 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
     if(cfg.config?.spotlightContent===true){
       const original=objectFields(sp.original),held=shaped.outcome==="held_out"||shaped.outcome==="gated";
       const before=spotlightSpill(ctx,sid,original.url,spillSession),raw=before.text;
-      const candidate=held?spotlightSpill(ctx,sid,original.shapedUrl,spillSession).text:undefined;
+      const proposed=held?(typeof original.shapedUrl==="string"&&original.shapedUrl===original.url?
+        {reason:"duplicate_reference",text:undefined}:spotlightSpill(ctx,sid,original.shapedUrl,spillSession)):undefined;
       const plain=shaped.outcome==="unchanged"||held;
-      const source=raw!==undefined?"original":plain?"plain":"unavailable";
+      const source=raw?"original":plain?"plain":"unavailable";
       const pair=start("spotlight.compare","CHAIN",parent);
       const a=fields.get(pair)!;
       Object.assign(a,shaped.span,dims,{"omp.spotlight.source":source});
-      if(source==="unavailable"&&before.reason)a["omp.spotlight.original_missing_reason"]=before.reason;
-      addText(pair,"input.value",raw??(plain?visible:undefined));
+      if(!raw&&(held||shaped.outcome==="applied"))a["omp.spotlight.original_missing_reason"]=before.reason??"empty_artifact";
+      if(proposed&&!proposed.text)a["omp.spotlight.candidate_missing_reason"]=proposed.reason??"empty_artifact";
+      addText(pair,"input.value",raw||(plain?visible:undefined));
       addText(pair,"output.value",visible);
-      addText(pair,"omp.spotlight.candidate",candidate);
+      addText(pair,"omp.spotlight.candidate",proposed?.text);
       if(typeof original.heat==="string"&&/^[0-9-]{1,5000}$/.test(original.heat))a["omp.spotlight.heat"]=original.heat;
       if(typeof original.why==="string"&&/^[asncbfr-]{1,5000}$/.test(original.why))a["omp.spotlight.why"]=original.why;
       const ranking=spotlightRanking(original);
@@ -1079,8 +1135,9 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
       const first=num(original.start),lines=num(original.lines);
       if(first!==undefined)a["omp.spotlight.start"]=first;
       if(lines!==undefined)a["omp.spotlight.lines"]=lines;
-      finish(pair);
-      recordMetrics({"omp.spotlight.comparisons":1},parent.startTimeUnixNano,{...dims,"omp.spotlight.source":source},parent.traceId);
+      const quality=finish(pair)??captureQuality(a,true);
+      recordMetrics({"omp.spotlight.comparisons":1},parent.startTimeUnixNano,{...dims,...quality,
+        "omp.agent.role":agentKind==="sub"?"sub":"main","omp.spotlight.source":source},parent.traceId);
     }
     if(path&&name==="read"&&follow.size<32&&(shaped.outcome==="applied"||shaped.outcome==="held_out")){
       // Snapshot just the parent reference before finish() attaches encoded content.
@@ -1122,10 +1179,11 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
       sessionFile=ctx.sessionManager?.getSessionFile?.();
     }catch{parentRef=sessionFile=undefined;}
   }
-  function start(name:string,kind:string,parent?:Span,client=false,event?:object){
+  function start(name:string,kind:string,parent?:Pick<Span,"traceId"|"spanId">,client=false,event?:object){
     return newSpan({sid,entryId,agentId,agentName,agentKind,parentAgentId,agentDepth},name,kind,parent,client,event);
   }
   function unlinkParent(){
+      if(spillSession)spillSession.activeRun=undefined;
     for(const key of links)if(activeParents.get(key)===run)activeParents.delete(key);
     links.length=0;
   }
@@ -1195,9 +1253,14 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
     }
   }
   // Start at the current end on activation, and never charge a replayed or discarded turn.
-  function journal(ctx:ExtensionContext,baseline=false){
+  function pollIdle(){
+    const sessionManager=idleManager?.deref();
+    if(!run&&sid&&journalReady&&sessionManager)journal({sessionManager});
+  }
+  function journal(ctx:Pick<ExtensionContext,"sessionManager">,baseline=false){
     const manager=ctx.sessionManager;
     if(!manager?.getEntries||!active())return;
+    if(baseline)idleManager=new WeakRef(manager);
     try{
       if(sid&&manager.getSessionId()!==sid)return;
       const entries=manager.getEntries();
@@ -1245,7 +1308,11 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
         if(usd!==undefined)a["omp.cost.usd"]=usd;
         if(ttftMs!==undefined)a["gen_ai.response.time_to_first_chunk"]=ttftMs/1000;
         if(durationMs!==undefined)a["omp.llm.duration_ms"]=durationMs;
-        if(item.cacheRefresh)a["omp.cache.refresh_hit"]=item.cacheRefresh.hit;
+        if((purpose==="cache-warm"||purpose==="cache-warm:extension-override")&&typeof item.cacheRefresh?.hit==="boolean"){
+          const hit=item.cacheRefresh.hit;
+          a["omp.cache.refresh_hit"]=hit;
+          recordMetrics({"omp.cache.refreshes":1},s.startTimeUnixNano,{...dims,"omp.cache.result":hit?"hit":"miss"},s.traceId);
+        }
         if(item.judgment){
           a["omp.judgment.answers"]=Object.keys(item.judgment.answers).length;
           a["omp.judgment.cached"]=item.judgment.cached??0;
@@ -1279,7 +1346,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
     clearRequest();toolParents.clear();
   }
   function discardStream(){
-    unlinkSpills(spillSession);spillSession=undefined;
+    unlinkSpills(spillSession);spillSession=undefined;idleManager=undefined;
     follow.clear();seenTools.clear();rankParents.clear();lastSystem=undefined;systemChanged=undefined;stats=runStats();
     spotlightSession=undefined;approvals.clear();
     unlinkParent();tools.clear();toolParents.clear();run=turn=llm=compact=retry=undefined;prompt=system="";
@@ -1318,7 +1385,8 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
     if(cfg.config?.spotlightContent===true)spillSession??=linkSpills(ctx,sid,cfg);
     const parent=parentAgentId&&parentAgentId===primary.agentId?primary.run:
       parentAgentId&&parentRef?activeParents.get(JSON.stringify([instance,project,parentRef,parentAgentId])):undefined;
-    run=start("agent.run","AGENT",parent,false,e);
+    run=start("agent.run","AGENT",parent??spillSession?.parent?.activeRun,false,e);
+      if(spillSession)spillSession.activeRun={traceId:run.traceId,spanId:run.spanId};
     stats=runStats();systemChanged=undefined;
     if(system){
       const current=digest(system);
@@ -1685,7 +1753,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
     }
     close(outcome==="error"||outcome==="aborted"?outcome:outcome==="toolUse"?"aborted":outcome?"ok":"unknown");void flush();
   });
-  return {handlers,identify,journal,close,discard:discardStream,recent,
+  return {handlers,identify,journal,pollIdle,close,discard:discardStream,recent,
     parallel:(count:number)=>{stats.peak=Math.max(stats.peak,count);},
     get agentId(){return agentId;},get agentKind(){return agentKind;},get run(){return run;},
     get sid(){return sid;},get usage(){return usage;},get runCount(){return runCount;},get lastRequest(){return lastRequest;}};
@@ -1724,7 +1792,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
       if(project!==next){
         await drain();
         if(queue.length||flight||pending.size)discard();
-        project=projectAttribute.stringValue=next;
+        project=projectAttribute.stringValue=next;lastPulse=undefined;
       }
       cfg={...cfg,cwd:root,project,reason:cfg.enabled?(test?"validation":"default"):cfg.reason};
     }
