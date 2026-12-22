@@ -295,9 +295,9 @@ function delegatedRoot(ctx:ExtensionContext,session:SpillSession|undefined,sid:s
   return false;
 }
 type SpillResult={text?:string;reason?:"no_reference"|"invalid_reference"|"session_mismatch"|"unverified_delegation"|"artifact_unavailable"};
-function spotlightSpill(ctx:ExtensionContext,sid:string|undefined,url:unknown,session?:SpillSession):SpillResult{
-  if(url==null)return {reason:"no_reference"};
-  if(typeof url!=="string"||!/^local:\/\/(?:0|[1-9]\d{0,9})\.log$/.test(url))return {reason:"invalid_reference"};
+function comparisonOwner(ctx:ExtensionContext,sid:string|undefined,session?:SpillSession):{
+  dir:string;root:string;short:boolean
+}|{reason:NonNullable<SpillResult["reason"]>}{
   try{
     const manager=ctx.sessionManager,local=ctx.localProtocolOptions;
     if(!sid||manager.getSessionId()!==sid)return {reason:"session_mismatch"};
@@ -311,12 +311,156 @@ function spotlightSpill(ctx:ExtensionContext,sid:string|undefined,url:unknown,se
     const candidate=join(dir,"local"),short=process.platform==="win32"&&candidate.length>=180;
     const root=short?join(tmpdir(),"omp-local",owner.replace(/[^a-zA-Z0-9_.-]/g,"_")):candidate;
     if(delegated&&!delegatedRoot(ctx,session,sid,dir,owner,root))return {reason:"unverified_delegation"};
+    return {dir,root,short};
+  }catch{return {reason:"artifact_unavailable"};}
+}
+function spotlightSpill(ctx:ExtensionContext,sid:string|undefined,url:unknown,session?:SpillSession):SpillResult{
+  if(url==null)return {reason:"no_reference"};
+  if(typeof url!=="string"||!/^local:\/\/(?:0|[1-9]\d{0,9})\.log$/.test(url))return {reason:"invalid_reference"};
+  const scope=comparisonOwner(ctx,sid,session);
+  if("reason" in scope)return scope;
+  try{
+    const {dir,short,root}=scope;
     directory(dir);
     if(short)directory(join(tmpdir(),"omp-local"));
     const path=join(directory(root),url.slice(8));
     const text=readSmall(path,4*1024*1024,true,process.getuid?.());
     return text===undefined?{reason:"artifact_unavailable"}:{text};
   }catch{return {reason:"artifact_unavailable"};}
+}
+// A raw read is paged on whole lines. OMP 19.8.9 emits no original URL for
+// this step. Only use the same completed read's in-memory display window.
+// Never open the requested file, guess an artifact ID or synthesize a holdout.
+type RawTarget={file:string;first:number;last?:number};
+function rawReadTarget(path:string):RawTarget|undefined{
+  const m=/^([^;,\r\n]+?)(?::raw(?::([L\d.+-]+))?|:([L\d.+-]+):raw)$/i.exec(path.trim());
+  if(!m||m[1].replace(/^[a-z]:[\\/]/i,"").includes(":"))return;
+  const file=digest(m[1]),range=m[2]??m[3];
+  if(!range)return {file,first:1};
+  const bounds=/^L?(\d+)(\.\.|[-+])(?:L?(\d+))?$/i.exec(range);
+  if(!bounds)return;
+  const first=Number(bounds[1]),count=bounds[2]==="+";
+  if(!Number.isSafeInteger(first)||!first||count&&!bounds[3])return;
+  const last=bounds[3]===undefined?undefined:Number(bounds[3])+(count?first-1:0);
+  if(last!==undefined&&(!Number.isSafeInteger(last)||last<=first))return;
+  return {file,first,last};
+}
+function rawReadWindow(details:Record<string,unknown>,sp:Record<string,unknown>,visible:string,target:RawTarget){
+  if(sp.tool!=="read"||sp.original!=null||sp.cappedTokens!==undefined||sp.gated===true||
+     !Array.isArray(sp.steps)||sp.steps.length!==1||sp.steps[0]!=="raw-truncated"||
+     details.raw!==true||details.rowPrefixes!==false||details.displayReadTargets!==undefined)return;
+  const display=objectFields(details.displayContent),text=display.text,rows=display.lineNumbers;
+  const start=num(display.startLine);
+  if(typeof text!=="string"||text.length<=12000||text.length!==sp.inChars||start!==target.first||
+     !Array.isArray(rows)||rows.length<2||rows.length>3000||!Number.isSafeInteger(start+rows.length)||
+     (target.last!==undefined&&start+rows.length-1>target.last)||
+     text.length>4*1024*1024||Buffer.byteLength(text)>4*1024*1024)return;
+  // A page of a larger file can itself contain a raw truncation. Only the
+  // verified outer notice falls outside the raw window's character count.
+  if(text.length!==sp.plainChars){
+    const size=sp.holdout===true?text.length:num(sp.outChars);
+    const page=size&&readPaging(details,sp,visible,size);
+    if(!page||page.first!==start||page.last!==start+rows.length-1)return;
+    visible=visible.slice(0,size);
+  }
+  const terminal=text.endsWith("\n")?"\n":"";
+  const lines=text.slice(0,text.length-terminal.length).split("\n",rows.length+1);
+  if(rows.length!==lines.length)return;
+  for(let i=0;i<rows.length;i++)if(rows[i]!==start+i)return;
+  if(sp.holdout===true)return visible===text?text:undefined;
+  if(visible.length!==sp.outChars||visible.length>=text.length)return;
+  // Match the exact prefix, line bounds and next-page hint for this target.
+  function pageEnd(from:number){
+    let end=from+1,size=lines[from].length;
+    while(end<lines.length&&size+1+lines[end].length<=12000)size+=1+lines[end++].length;
+    return end;
+  }
+  const shown=pageEnd(0);
+  if(shown>=lines.length)return;
+  const head=lines.slice(0,shown).join("\n")+"\n[:raw truncated at 12000 chars: lines "+
+    start+"-"+(start+shown-1)+" of "+start+"-"+(start+lines.length-1)+" shown verbatim. Read on with ";
+  const tail=":"+(start+shown)+"-"+(start+pageEnd(shown)-1)+":raw.]"+terminal;
+  if(!visible.startsWith(head)||!visible.endsWith(tail)||visible.length<=head.length+tail.length)return;
+  const path=visible.slice(head.length,-tail.length);
+  if(path.length<=4096&&digest(path)===target.file)return text;
+}
+
+// Spotlight counts the body before the tool wrapper appends its notices.
+// Require the exact suffix and corroborating host metadata. Keep the entire
+// delivered text, including the notice, and recheck for clipping after encoding.
+function deliveryNotice(name:string,details:Record<string,unknown>,sp:Record<string,unknown>,visible:string){
+  const size=num(sp.holdout===true?sp.plainChars:sp.outChars);
+  if(name!==sp.tool||!size||!Number.isSafeInteger(size)||size>=visible.length||visible.length-size>512)return;
+  const tail=visible.slice(size);
+  if(name==="bash"){
+    const ms=num(details.wallTimeMs);
+    if(details.wallTimeNoticeEmitted===true&&ms!==undefined&&ms>=1000&&
+       tail==="\n\n[took "+(ms/1000).toFixed(2)+"s]")return "wall_time";
+  }
+  if(name==="read"&&sp.holdout!==true&&readPaging(details,sp,visible,size))return "paging";
+}
+function readPaging(details:Record<string,unknown>,sp:Record<string,unknown>,visible:string,size:number){
+  if(!Number.isSafeInteger(size)||size>=visible.length||visible.length-size>512)return;
+  const tail=visible.slice(size),input=num(sp.inChars);
+  if(!input||sp.plainChars!==input+tail.length)return;
+  const page=readPage(details);
+  if(page&&tail==="\n\n["+page.text+"]")return page;
+}
+function readPage(details:Record<string,unknown>){
+  const meta=objectFields(details.meta),t=objectFields(meta.truncation),range=objectFields(t.shownRange);
+  const first=num(range.start),last=num(range.end),total=num(t.totalLines);
+  if(t.direction!=="head"||t.truncatedBy!=="lines"||t.partialLine||t.artifactId!=null||
+     !first||!last||!total||![first,last,total].every(Number.isSafeInteger)||
+     first>last||last>=total||t.nextOffset!==last+1||t.outputLines!==last-first+1)return;
+  return {first,last,text:"Showing lines "+first+"-"+last+" of "+total+". Use :"+(last+1)+"- to continue"};
+}
+// A column cap shortens the display before ranking. The verified artifact
+// still holds whole lines. Prove the exact displayed text and both affected
+// line numbers before treating that larger original as complete.
+function columnNotice(name:string,details:Record<string,unknown>,sp:Record<string,unknown>,visible:string,raw?:string){
+  if(!raw||name!==sp.tool||(name!=="read"&&name!=="eval")||sp.gated===true||sp.cappedTokens!==undefined)return;
+  const meta=objectFields(details.meta),c=objectFields(objectFields(meta.limits).columnTruncated);
+  const width=num(c.maxColumn),range=objectFields(c.lines),first=num(range.first),last=num(range.last);
+  const input=num(sp.inChars),size=sp.holdout===true?input:num(sp.outChars);
+  if(!width||!first||!last||!input||!size||![width,first,last,input,size].every(Number.isSafeInteger)||
+     first>last||c.rawByteCap!=null||c.artifactElidedBytes!=null||
+     visible.length<=size||visible.length-size>512||sp.plainChars!==input+visible.length-size)return;
+  let base:string;
+  const page=meta.truncation!=null?readPage(details):undefined;
+  if(meta.truncation!=null&&!page)return;
+  if(name==="eval"){
+    // This label is only compared with the suffix. Never open the referenced log.
+    if(page||c.unit!=="bytes"||sp.holdout===true||raw.length!==input||c.selectorBase!=null||
+       typeof c.artifactId!=="string"||!/^(0|[1-9]\d{0,9})$/.test(c.artifactId))return;
+    base="local://"+c.artifactId+".log";
+  }else{
+    if((c.unit??"chars")!=="chars"||c.artifactId!=null||typeof c.selectorBase!=="string"||
+       c.selectorBase.length>4096||/[\r\n]/.test(c.selectorBase)||details.rowPrefixes!==false||
+       details.raw===true||details.displayReadTargets!==undefined)return;
+    base=c.selectorBase;
+    const window=objectFields(details.displayContent),original=objectFields(sp.original);
+    const start=num(window.startLine),rows=window.lineNumbers,text=window.text;
+    if(!start||!Number.isSafeInteger(start)||start!==original.start||!Array.isArray(rows)||!rows.length||
+       rows.length>20000||rows.length!==original.lines||typeof text!=="string"||text.length!==input||
+       (page&&(page.first!==start||page.last!==start+rows.length-1))||
+       (sp.holdout===true&&!visible.startsWith(text)))return;
+    const lines=raw.split("\n",rows.length+1);
+    if(rows.length!==lines.length)return;
+    let low:number|undefined,high:number|undefined;
+    for(let i=0;i<lines.length;i++){
+      if(rows[i]!==start+i)return;
+      if(lines[i].length>width){
+        low??=start+i;high=start+i;
+        lines[i]=lines[i].slice(0,width)+"…";
+      }
+    }
+    if(first!==low||last!==high||text!==lines.join("\n"))return;
+  }
+  const prefix=page?page.text+". ":"";
+  const rest=last===first?"":"; cut lines run to line "+last+", each read the same way";
+  const notice="Some lines truncated to "+width+" "+(c.unit??"chars")+". Use "+base+":raw:"+first+"-"+first+
+    " to read line "+first+" whole"+rest;
+  if(visible.slice(size)==="\n\n["+prefix+notice+"]")return page?"paging_columns":"columns";
 }
 // Measure the encoded pair, including any truncation to fit the wire. These
 // bounded labels describe what the client queued, not an acknowledgement from
@@ -332,10 +476,17 @@ function captureQuality(a:Attr,bufferFull=false):Attr{
     if(text.length!==a["omp.original_units."+key])return "clipped";
     return expected!==undefined&&expected!==text.length?"length_mismatch":"ok";
   };
-  const original=status("input.value","inChars","omp.spotlight.original_missing_reason");
-  const delivery=bufferFull?"buffer_full":status("output.value",held?"plainChars":"outChars");
+  let original=status("input.value","inChars","omp.spotlight.original_missing_reason");
+  let delivery=bufferFull?"buffer_full":status("output.value",held?"plainChars":"outChars");
+  const notice=a["omp.spotlight.delivery_notice"];
+  if(notice==="columns"||notice==="paging_columns"){
+    if(original==="length_mismatch")original="ok_columns";
+    if(delivery==="length_mismatch"||delivery==="ok")delivery="ok_"+notice;
+  }
+  if(delivery==="length_mismatch"&&(notice==="wall_time"||notice==="paging"))delivery="ok_"+notice;
   const candidate=held?status("omp.spotlight.candidate","outChars","omp.spotlight.candidate_missing_reason"):"not_applicable";
-  const full=original==="ok"&&delivery==="ok"&&(!held||candidate==="ok");
+  const full=(original==="ok"||original==="ok_columns")&&
+    ["ok","ok_wall_time","ok_paging","ok_columns","ok_paging_columns"].includes(delivery)&&(!held||candidate==="ok");
   return {"omp.spotlight.capture":full?"full":"incomplete","omp.spotlight.original_status":original,
     "omp.spotlight.delivery_status":delivery,"omp.spotlight.candidate_status":candidate};
 }
@@ -1076,7 +1227,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   let run:Span|undefined,turn:Span|undefined,llm:Span|undefined,compact:Span|undefined,retry:Span|undefined;
   let prompt="",system="",fallbackApplied=false;
   let requestedModel:string|undefined,requestId:string|undefined,httpStatus:number|undefined,lastRequest:UsageEvent|undefined;
-  const toolParents=new Map<string,string>(),tools=new Map<string,{span:Span;name:unknown;path?:string}>();
+  const toolParents=new Map<string,string>(),tools=new Map<string,{span:Span;name:unknown;path?:string;rawTarget?:RawTarget}>();
   let headersAt:number|undefined,requestAt:number|undefined,lastSystem:string|undefined,systemChanged:boolean|undefined;
   function clearRequest(){requestedModel=requestId=undefined;httpStatus=headersAt=requestAt=undefined;}
   type Follow={parent:Span;dims:Attr;hidden?:Set<string>;tools:number;tokens:number;responses:number;missing:number;usd:number;unpriced:number};
@@ -1105,19 +1256,30 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
     finish(s,item.dims);
   }
   function compareResult(ctx:ExtensionContext,parent:Span,sp:Record<string,unknown>,visible:string,
-    shaped:NonNullable<ReturnType<typeof spotlightResult>>,name:string,path?:string){
+    shaped:NonNullable<ReturnType<typeof spotlightResult>>,name:string,details:Record<string,unknown>,path?:string,rawTarget?:RawTarget){
     const dims={"gen_ai.tool.name":name,...shaped.dims};
     let hidden:Set<string>|undefined;
     if(cfg.config?.spotlightContent===true){
       const original=objectFields(sp.original),held=shaped.outcome==="held_out"||shaped.outcome==="gated";
-      const before=spotlightSpill(ctx,sid,original.url,spillSession),raw=before.text;
+      const before=spotlightSpill(ctx,sid,original.url,spillSession);
+      let display:string|undefined;
+      if(name==="read"&&path&&rawTarget&&before.reason==="no_reference"&&
+         (held||shaped.outcome==="applied")&&sp.original==null){
+        const owner=comparisonOwner(ctx,sid,spillSession);
+        if("reason" in owner)before.reason=owner.reason;
+        else if(agentKind==="sub"&&!spillSession?.parent)before.reason="unverified_delegation";
+        else display=rawReadWindow(details,sp,visible,rawTarget);
+      }
+      const raw=before.text??display;
       const proposed=held?(typeof original.shapedUrl==="string"&&original.shapedUrl===original.url?
         {reason:"duplicate_reference",text:undefined}:spotlightSpill(ctx,sid,original.shapedUrl,spillSession)):undefined;
       const plain=shaped.outcome==="unchanged"||held;
-      const source=raw?"original":plain?"plain":"unavailable";
+      const source=display?"read_display":raw?"original":plain?"plain":"unavailable";
       const pair=start("spotlight.compare","CHAIN",parent);
       const a=fields.get(pair)!;
       Object.assign(a,shaped.span,dims,{"omp.spotlight.source":source});
+      const notice=deliveryNotice(name,details,sp,visible)??columnNotice(name,details,sp,visible,before.text);
+      if(notice)a["omp.spotlight.delivery_notice"]=notice;
       if(!raw&&(held||shaped.outcome==="applied"))a["omp.spotlight.original_missing_reason"]=before.reason??"empty_artifact";
       if(proposed&&!proposed.text)a["omp.spotlight.candidate_missing_reason"]=proposed.reason??"empty_artifact";
       addText(pair,"input.value",raw||(plain?visible:undefined));
@@ -1602,7 +1764,8 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
       }else if(seenTools.size<512)seenTools.add(key);
     }
     for(const item of follow.values())item.tools++;
-    tools.set(e.toolCallId,{span:s,name,path});
+    const rawTarget=path&&cfg.config?.spotlightContent===true?rawReadTarget(String(input.path)):undefined;
+    tools.set(e.toolCallId,{span:s,name,path,rawTarget});
   });
   listen("tool_execution_end",(e,ctx)=>{
     const entry=tools.get(e.toolCallId);if(!entry)return;
@@ -1610,7 +1773,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
     const {span:s}=entry,name=label(e.toolName??entry.name)||"unknown";
     const result=objectFields(e.result);
     const visible=readText(e.result)||readText(result.output)||readText(objectFields(result.error).message);
-    const sp=objectFields(objectFields(result.details).spotlight),shaped=spotlightResult(sp);
+    const details=objectFields(result.details),sp=objectFields(details.spotlight),shaped=spotlightResult(sp);
     const failed=!!(e.isError||result.isError);
     if(failed)stats.failed++;
     if(entry.path&&!failed){
@@ -1622,7 +1785,8 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
       if(call&&rankParents.size<256)rankParents.set(call,{...s});
       Object.assign(fields.get(s)!,shaped.span);
       recordMetrics(shaped.metrics,s.startTimeUnixNano,{"gen_ai.tool.name":name,...shaped.dims},s.traceId);
-      compareResult(ctx,s,sp,visible,shaped,name,failed?undefined:entry.path);
+      const valid=!failed&&entry.name===name;
+      compareResult(ctx,s,sp,visible,shaped,name,valid?details:{},valid?entry.path:undefined,entry.rawTarget);
     }
     addText(s,"output.value",visible);
     const duration=Math.max(0,Date.now()-Number(BigInt(s.startTimeUnixNano)/1000000n));
@@ -1631,23 +1795,38 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
     finish(s,{"tool.name":name,"gen_ai.operation.name":"execute_tool","gen_ai.tool.name":name,"omp.tool.duration_ms":duration},failed);
   });
   listen("turn_end",()=>{finish(turn);turn=undefined;});
-  listen("auto_compaction_start",e=>{
+  function contextTokens(ctx:ExtensionContext){
+    try{return num(ctx.getContextUsage?.()?.tokens);}catch{return undefined;}
+  }
+  listen("auto_compaction_start",(e,ctx)=>{
     compact=start("agent.compact","CHAIN",run);
-    Object.assign(fields.get(compact)!,attributesForIds({"omp.compaction.reason":label(e.reason),"omp.compaction.action":label(e.action)}));
+    const a=fields.get(compact)!;
+    Object.assign(a,attributesForIds({"omp.compaction.reason":label(e.reason),"omp.compaction.action":label(e.action)}));
+    // OMP's elision paths normally finish without a compaction entry.
+    if(e.action==="spotlight"||e.action==="shake"){
+      const before=contextTokens(ctx);
+      if(before!==undefined){
+        a["omp.compaction.tokens_before"]=before;
+        a["omp.compaction.before_source"]="context_sample";
+      }
+    }
   });
   function compactSizes(s:Span,entry:unknown){
     const row=objectFields(entry),a=fields.get(s)!;
     const method=label(row.method);
     if(method&&!a["omp.compaction.action"])a["omp.compaction.action"]=method;
     const before=num(row.tokensBefore),after=num(row.tokensAfter)??num(objectFields(row.details).tokensAfter);
-    if(before!==undefined)a["omp.compaction.tokens_before"]=before;
+    if(before!==undefined){
+      a["omp.compaction.tokens_before"]=before;
+      a["omp.compaction.before_source"]="entry";
+    }
     if(after!==undefined)a["omp.compaction.tokens_after"]=after;
   }
   function measureCompact(s:Span,ctx:ExtensionContext){
     const a=fields.get(s)!,before=num(a["omp.compaction.tokens_before"]);
     let after=num(a["omp.compaction.tokens_after"]);
     if(after===undefined){
-      try{after=num(ctx.getContextUsage?.()?.tokens);}catch{}
+      after=contextTokens(ctx);
       if(after!==undefined)a["omp.compaction.after_source"]="context_sample";
     }else a["omp.compaction.after_source"]="entry";
     if(after!==undefined)a["omp.compaction.tokens_after"]=after;
@@ -1657,6 +1836,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
       "omp.compaction.paired":paired?1:undefined,"omp.compaction.paired_before_tokens":paired?before:undefined,
       "omp.compaction.paired_after_tokens":paired?after:undefined,"omp.compaction.completed":1},
       s.startTimeUnixNano,{"omp.compaction.action":label(a["omp.compaction.action"])??"manual",
+          "omp.compaction.before_source":label(a["omp.compaction.before_source"])??"unknown",
         "omp.compaction.after_source":label(a["omp.compaction.after_source"])??"unknown"},s.traceId);
   }
   listen("session_compact",(e,ctx)=>{
