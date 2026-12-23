@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Capture is disabled until the active OMP profile explicitly opts in.
-// One transport for enriched host events. Only OMP can configure its built-in OTLP provider.
 import type { ExtensionAPI, ExtensionContext, ExtensionEvent } from "@oh-my-pi/pi-coding-agent";
 import { realpathSync, readSync, lstatSync, fstatSync, writeFileSync, renameSync, unlinkSync, readdirSync, linkSync, openSync, closeSync, fchmodSync, constants } from "node:fs";
 import { resolve, join, dirname, isAbsolute } from "node:path";
@@ -15,7 +14,7 @@ type Observation=(event:ExtensionEvent,ctx:ExtensionContext)=>void;
 type AgentStream={
   parallel:(count:number)=>void;
   handlers:Record<string,Observation>;identify:(ctx:ExtensionContext)=>void;close:(status:CaptureStatus|"unknown",incomplete?:boolean)=>void;
-  journal:(ctx:ExtensionContext,baseline?:boolean)=>void;pollIdle:()=>void;
+  journal:(ctx:ExtensionContext,baseline?:boolean)=>void;pollIdle:()=>void;pollRanks:()=>void;
   discard:()=>void;recent:string[];readonly agentId?:string;readonly agentKind?:string;readonly run?:Span;readonly sid?:string;
   readonly usage:Record<string,number>;readonly runCount:number;readonly lastRequest?:UsageEvent;
 };
@@ -181,14 +180,12 @@ function denial(cfg:Settings){
 }
 const day=86400000, usageMaxBytes=16*1024*1024, usageMaxRows=50000;
 const hexId=(v:unknown):v is string=>typeof v==="string"&&/^[0-9a-f]{32}$/.test(v)&&!/^0+$/.test(v);
-// Native identifiers are opaque, not necessarily hex. Never use them as filenames or metric labels.
 function hostId(value:unknown){
   if(typeof value!=="string"||!/^[a-zA-Z0-9][a-zA-Z0-9_.:/@+~-]{0,255}$/.test(value)||
      /\/\/|(?:^|[/:])\.{1,2}(?:[/:]|$)|^(?:sk[-_]|gh[pousr]_|github_pat_|AKIA|ASIA|AIza|xox[baprs]-)/i.test(value))return;
   return value;
 }
 function toolId(value:unknown){
-  // OMP encodes OpenAI Responses tool calls as callId|itemId.
   if(typeof value!=="string")return;
   const parts=value.split("|");
   if(parts.length<=2&&parts.every(part=>hostId(part)))return value;
@@ -224,20 +221,12 @@ function spotlightResult(sp:Record<string,unknown>){
     "omp.spotlight.paired_plain_tokens":plain,"omp.spotlight.capped":num(sp.cappedTokens)===undefined?undefined:1,
     "omp.spotlight.out_tokens":outcome==="unchanged"?undefined:out}};
 }
-// OMP rebinds extension factories for tasks. Its task sessions keep their own
-// journals but adopt the root's artifact manager and local protocol options.
-// Retain only host identity evidence across turns. A session file is a lookup
-// key, never a path to read. The registry is scoped to the actual manager object.
 type SpillSession={
   file:string;sid:string;agent:string;depth:number;dir:string;scope:string;owner:string;project:string;
   activeRun?:Pick<Span,"traceId"|"spanId">;
   local:NonNullable<ExtensionContext["localProtocolOptions"]>;
   members:Map<string,SpillSession>;parent?:SpillSession;
 };
-// Isolated worktrees re-import the extension, even within one OMP process.
-// Only a host-owned artifact manager can address a registration. Keep the
-// rendezvous non-enumerable, scoped to this build and free of span content.
-// A conflicting or unavailable global slot must never authorize a spill.
 type SpillRegistry=WeakMap<object,Map<string,SpillSession>>;
 function spillRegistry():SpillRegistry|undefined{
   const slot=Symbol.for("@actu4l-human/omp-observability/spills/"+version);
@@ -259,8 +248,6 @@ function liveBranch(session:SpillSession){
   }
   return false;
 }
-// Verify the live OMP task before selecting a route. Do not register a child
-// until capture is active, and repeat the proof at registration and on reads.
 function spillLink(ctx:ExtensionContext,scope:string){
   try{
     const m=ctx.sessionManager,local=ctx.localProtocolOptions,agent=hostId(ctx.agent?.id),depth=ctx.agent?.depth;
@@ -304,7 +291,6 @@ function delegatedRoot(ctx:ExtensionContext,session:SpillSession|undefined,sid:s
      ctx.agent.kind!=="sub"||ctx.agent.id!==session.agent||ctx.agent.depth!==session.depth||
      ctx.agent.parentId!==session.parent.agent||m.getSessionFile?.()!==session.file||
      m.getHeader?.()?.parentSession!==session.parent.file||m.getHeader?.()?.forkTrigger!=="task")return false;
-  // A switched, cleared or stopped ancestor revokes the whole branch.
   return liveBranch(session);
 }
 type SpillResult={text?:string;reason?:"no_reference"|"invalid_reference"|"session_mismatch"|"unverified_delegation"|"artifact_unavailable"};
@@ -318,7 +304,6 @@ function comparisonOwner(ctx:ExtensionContext,sid:string|undefined,session?:Spil
     if(!dir||local?.getArtifactsDir&&local.getArtifactsDir()!==dir)return {reason:"session_mismatch"};
     const owner=local?.getSessionId?hostId(local.getSessionId()):sid;
     if(!owner)return {reason:"session_mismatch"};
-    // A missing or child-local protocol ID cannot authorize a parent's directory.
     const delegated=owner!==sid||!!session?.parent||
       (ctx.agent?.kind==="sub"&&manager.getSessionFile?.()!==dir+".jsonl");
     const candidate=join(dir,"local"),short=process.platform==="win32"&&candidate.length>=180;
@@ -341,9 +326,6 @@ function spotlightSpill(ctx:ExtensionContext,sid:string|undefined,url:unknown,se
     return text===undefined?{reason:"artifact_unavailable"}:{text};
   }catch{return {reason:"artifact_unavailable"};}
 }
-// A raw read is paged on whole lines. OMP 19.8.9 emits no original URL for
-// this step. Only use the same completed read's in-memory display window.
-// Never open the requested file, guess an artifact ID or synthesize a holdout.
 type RawTarget={file:string;first:number;last?:number};
 function rawReadTarget(path:string):RawTarget|undefined{
   const m=/^([^;,\r\n]+?)(?::raw(?::([L\d.+-]+))?|:([L\d.+-]+):raw)$/i.exec(path.trim());
@@ -368,8 +350,6 @@ function rawReadWindow(details:Record<string,unknown>,sp:Record<string,unknown>,
      !Array.isArray(rows)||rows.length<2||rows.length>3000||!Number.isSafeInteger(start+rows.length)||
      (target.last!==undefined&&start+rows.length-1>target.last)||
      text.length>4*1024*1024||Buffer.byteLength(text)>4*1024*1024)return;
-  // A page of a larger file can itself contain a raw truncation. Only the
-  // verified outer notice falls outside the raw window's character count.
   if(text.length!==sp.plainChars){
     const size=sp.holdout===true?text.length:num(sp.outChars);
     const page=size&&readPaging(details,sp,visible,size);
@@ -382,7 +362,6 @@ function rawReadWindow(details:Record<string,unknown>,sp:Record<string,unknown>,
   for(let i=0;i<rows.length;i++)if(rows[i]!==start+i)return;
   if(sp.holdout===true)return visible===text?text:undefined;
   if(visible.length!==sp.outChars||visible.length>=text.length)return;
-  // Match the exact prefix, line bounds and next-page hint for this target.
   function pageEnd(from:number){
     let end=from+1,size=lines[from].length;
     while(end<lines.length&&size+1+lines[end].length<=12000)size+=1+lines[end++].length;
@@ -398,52 +377,91 @@ function rawReadWindow(details:Record<string,unknown>,sp:Record<string,unknown>,
   if(path.length<=4096&&digest(path)===target.file)return text;
 }
 
-// Spotlight counts the body before the tool wrapper appends its notices.
-// Require the exact suffix and corroborating host metadata. Keep the entire
-// delivered text, including the notice, and recheck for clipping after encoding.
-function deliveryNotice(name:string,details:Record<string,unknown>,sp:Record<string,unknown>,visible:string){
+function deliveryNotice(name:string,details:Record<string,unknown>,sp:Record<string,unknown>,visible:string,raw?:string,failed=false){
   const size=num(sp.holdout===true?sp.plainChars:sp.outChars);
   if(name!==sp.tool||!size||!Number.isSafeInteger(size)||size>=visible.length||visible.length-size>512)return;
   const tail=visible.slice(size);
   if(name==="bash"){
-    const ms=num(details.wallTimeMs);
-    if(details.wallTimeNoticeEmitted===true&&ms!==undefined&&ms>=1000&&
-       tail==="\n\n[took "+(ms/1000).toFixed(2)+"s]")return "wall_time";
+    const ms=num(details.wallTimeMs),requested=num(details.requestedTimeoutSeconds),timeout=num(details.timeoutSeconds);
+    const exit=details.exitCode;
+    if(details.outputIncomplete===true||details.timedOut===true||failed!==nonzeroExit(exit)||
+       (exit!=null&&exit!==0&&!nonzeroExit(exit)))return;
+    const notes:string[]=[];
+    if(details.wallTimeNoticeEmitted===true){
+      if(ms===undefined||ms<1000)return;
+      notes.push("[took "+(ms/1000).toFixed(2)+"s]");
+    }else if(ms!==undefined&&ms>=1000)return;
+    const clamped=requested!==undefined&&timeout!==undefined&&requested!==timeout;
+    if(clamped){
+      if(!timeout||details.timeoutDisabled===true||!Number.isSafeInteger(timeout)||!Number.isSafeInteger(requested))return;
+      notes.push("[timeout clamped: "+requested+"s → "+timeout+"s]");
+    }
+    let suffix=notes.length?"\n\n"+notes.join("\n"):"";
+    if(failed){
+      if(visible.startsWith("[exit code "))return;
+      suffix+="\n\n[exit code "+exit+"]";
+    }
+    if(tail===suffix)return failed?"exit":clamped?"timeout_clamp":"wall_time";
   }
-  if(name==="read"&&sp.holdout!==true&&readPaging(details,sp,visible,size))return "paging";
+  if(name==="read"&&sp.holdout!==true&&readPaging(details,sp,visible,size,raw))return "paging";
 }
-function readPaging(details:Record<string,unknown>,sp:Record<string,unknown>,visible:string,size:number){
+function readPaging(details:Record<string,unknown>,sp:Record<string,unknown>,visible:string,size:number,raw?:string){
   if(!Number.isSafeInteger(size)||size>=visible.length||visible.length-size>512)return;
   const tail=visible.slice(size),input=num(sp.inChars);
-  if(!input||sp.plainChars!==input+tail.length)return;
   const page=readPage(details);
-  if(page&&tail==="\n\n["+page.text+"]")return page;
+  if(!page||!input||tail!=="\n\n["+page.text+"]")return;
+  if(sp.plainChars===input+tail.length)return page;
+  const display=objectFields(details.displayContent),original=objectFields(sp.original),rows=display.lineNumbers;
+  const plain=num(sp.plainChars);
+  if(raw&&raw.length===input&&raw===display.text&&plain&&plain<input&&Number.isSafeInteger(plain)&&
+     details.totalLines===page.total&&details.rowPrefixes===false&&!details.raw&&!details.displayReadTargets&&
+     original.start===page.first&&display.startLine===page.first&&Array.isArray(rows)&&rows.length<=20000&&
+     rows.length===page.last-page.first+1&&rows.length===original.lines&&raw.split("\n",rows.length+1).length===rows.length){
+    for(let i=0;i<rows.length;i++)if(rows[i]!==page.first+i)return;
+    return page;
+  }
+}
+function byteLabel(value:unknown){
+  let n=num(value);
+  if(!n||!Number.isSafeInteger(n))return;
+  if(n<1024)return n+"B";
+  for(const unit of ["KB","MB","GB"]){
+    n/=1024;
+    if(Number(n.toFixed(1))<1024||unit==="GB")return n.toFixed(1)+unit;
+  }
 }
 function readPage(details:Record<string,unknown>){
   const meta=objectFields(details.meta),t=objectFields(meta.truncation),range=objectFields(t.shownRange);
   const first=num(range.start),last=num(range.end),total=num(t.totalLines);
-  if(t.direction!=="head"||t.truncatedBy!=="lines"||t.partialLine||t.artifactId!=null||
+  if(t.direction!=="head"||t.partialLine||t.artifactId!=null||t.artifactElidedBytes!=null||
      !first||!last||!total||![first,last,total].every(Number.isSafeInteger)||
      first>last||last>=total||t.nextOffset!==last+1||t.outputLines!==last-first+1)return;
-  return {first,last,text:"Showing lines "+first+"-"+last+" of "+total+". Use :"+(last+1)+"- to continue"};
+  let limit="";
+  if(t.truncatedBy==="bytes"){
+    const bytes=num(t.outputBytes),budget=num(t.maxBytes??t.outputBytes),source=num(t.totalBytes);
+    const label=byteLabel(budget);
+    if(!label||!bytes||!budget||!source||![bytes,source].every(Number.isSafeInteger)||bytes>budget||bytes>=source)return;
+    limit=" ("+label+" limit)";
+  }else if(t.truncatedBy!=="lines")return;
+  return {first,last,total,text:"Showing lines "+first+"-"+last+" of "+total+limit+". Use :"+(last+1)+"- to continue"};
 }
-// A column cap shortens the display before ranking. The verified artifact
-// still holds whole lines. Prove the exact displayed text and both affected
-// line numbers before treating that larger original as complete.
 function columnNotice(name:string,details:Record<string,unknown>,sp:Record<string,unknown>,visible:string,raw?:string){
   if(!raw||name!==sp.tool||(name!=="read"&&name!=="eval")||sp.gated===true||sp.cappedTokens!==undefined)return;
   const meta=objectFields(details.meta),c=objectFields(objectFields(meta.limits).columnTruncated);
   const width=num(c.maxColumn),range=objectFields(c.lines),first=num(range.first),last=num(range.last);
-  const input=num(sp.inChars),size=sp.holdout===true?input:num(sp.outChars);
-  if(!width||!first||!last||!input||!size||![width,first,last,input,size].every(Number.isSafeInteger)||
-     first>last||c.rawByteCap!=null||c.artifactElidedBytes!=null||
-     visible.length<=size||visible.length-size>512||sp.plainChars!==input+visible.length-size)return;
-  let base:string;
+  const window=objectFields(details.displayContent),original=objectFields(sp.original);
+  const input=num(sp.inChars),plain=num(sp.plainChars),text=window.text,held=sp.holdout===true;
+  const size=held&&typeof text==="string"?text.length:num(sp.outChars);
+  if(!width||!first||!last||!input||!plain||!size||![width,first,last,input,plain,size].every(Number.isSafeInteger)||
+     first>last||c.artifactElidedBytes!=null||
+     visible.length<=size||visible.length-size>512)return;
+  let base:string,cap="whole";
   const page=meta.truncation!=null?readPage(details):undefined;
   if(meta.truncation!=null&&!page)return;
+  const whole=name==="read"&&plain<input&&original.start===1&&original.lines===details.totalLines;
+  if(!whole&&plain!==input+visible.length-size)return;
   if(name==="eval"){
-    // This label is only compared with the suffix. Never open the referenced log.
-    if(page||c.unit!=="bytes"||sp.holdout===true||raw.length!==input||c.selectorBase!=null||
+    if(page||c.unit!=="bytes"||c.rawByteCap!=null||sp.holdout===true||raw.length!==input||c.selectorBase!=null||
        typeof c.artifactId!=="string"||!/^(0|[1-9]\d{0,9})$/.test(c.artifactId))return;
     base="local://"+c.artifactId+".log";
   }else{
@@ -451,33 +469,37 @@ function columnNotice(name:string,details:Record<string,unknown>,sp:Record<strin
        c.selectorBase.length>4096||/[\r\n]/.test(c.selectorBase)||details.rowPrefixes!==false||
        details.raw===true||details.displayReadTargets!==undefined)return;
     base=c.selectorBase;
-    const window=objectFields(details.displayContent),original=objectFields(sp.original);
-    const start=num(window.startLine),rows=window.lineNumbers,text=window.text;
+    const start=num(window.startLine),rows=window.lineNumbers,count=num(original.lines);
     if(!start||!Number.isSafeInteger(start)||start!==original.start||!Array.isArray(rows)||!rows.length||
-       rows.length>20000||rows.length!==original.lines||typeof text!=="string"||text.length!==input||
+       !count||!Number.isSafeInteger(count)||count>20000||typeof text!=="string"||
        (page&&(page.first!==start||page.last!==start+rows.length-1))||
-       (sp.holdout===true&&!visible.startsWith(text)))return;
-    const lines=raw.split("\n",rows.length+1);
-    if(rows.length!==lines.length)return;
+       (held&&(visible.length!==plain||!visible.startsWith(text))))return;
+    if(whole&&held){
+      if(!page||page.total!==count||rows.length>=count)return;
+    }else if(rows.length!==count||text.length!==input||(whole&&page))return;
+    const lines=raw.split("\n",count+1);
+    if(lines.length!==count||first<start||last>=start+rows.length)return;
+    if(c.rawByteCap!=null){
+      const bytes=num(c.rawByteCap),label=byteLabel(bytes);
+      if(!bytes||!label||Buffer.byteLength(lines[first-start])<=bytes)return;
+      cap="uncut, byte-capped at "+label;
+    }
     let low:number|undefined,high:number|undefined;
     for(let i=0;i<lines.length;i++){
-      if(rows[i]!==start+i)return;
+      if(i<rows.length&&rows[i]!==start+i)return;
       if(lines[i].length>width){
-        low??=start+i;high=start+i;
+        if(i<rows.length){low??=start+i;high=start+i;}
         lines[i]=lines[i].slice(0,width)+"…";
       }
     }
-    if(first!==low||last!==high||text!==lines.join("\n"))return;
+    if(first!==low||last!==high||lines.join("\n").length!==input||text!==lines.slice(0,rows.length).join("\n"))return;
   }
   const prefix=page?page.text+". ":"";
   const rest=last===first?"":"; cut lines run to line "+last+", each read the same way";
   const notice="Some lines truncated to "+width+" "+(c.unit??"chars")+". Use "+base+":raw:"+first+"-"+first+
-    " to read line "+first+" whole"+rest;
+    " to read line "+first+" "+cap+rest;
   if(visible.slice(size)==="\n\n["+prefix+notice+"]")return page?"paging_columns":"columns";
 }
-// Measure the encoded pair, including any truncation to fit the wire. These
-// bounded labels describe what the client queued, not an acknowledgement from
-// Phoenix. Never put content, identifiers or artifact references in metrics.
 function captureQuality(a:Attr,bufferFull=false):Attr{
   const outcome=a["omp.spotlight.outcome"],held=outcome==="held_out";
   if(!held&&outcome!=="applied")return {};
@@ -496,15 +518,16 @@ function captureQuality(a:Attr,bufferFull=false):Attr{
     if(original==="length_mismatch")original="ok_columns";
     if(delivery==="length_mismatch"||delivery==="ok")delivery="ok_"+notice;
   }
-  if(delivery==="length_mismatch"&&(notice==="wall_time"||notice==="paging"))delivery="ok_"+notice;
+  if(delivery==="length_mismatch"&&(notice==="wall_time"||notice==="paging"||notice==="timeout_clamp"||notice==="exit"))delivery="ok_"+notice;
   const candidate=held?status("omp.spotlight.candidate","outChars","omp.spotlight.candidate_missing_reason"):"not_applicable";
   const full=(original==="ok"||original==="ok_columns")&&
-    ["ok","ok_wall_time","ok_paging","ok_columns","ok_paging_columns"].includes(delivery)&&(!held||candidate==="ok");
+    ["ok","ok_wall_time","ok_paging","ok_columns","ok_paging_columns","ok_timeout_clamp","ok_exit"].includes(delivery)&&(!held||candidate==="ok");
+  const expected=num(a[held?"omp.spotlight.plainChars":"omp.spotlight.outChars"]);
+  const difference=delivery==="length_mismatch"&&expected!==undefined?String(a["output.value"]).length>expected?"extra":"short":undefined;
   return {"omp.spotlight.capture":full?"full":"incomplete","omp.spotlight.original_status":original,
+    ...attributesForIds({"omp.spotlight.delivery_difference":difference}),
     "omp.spotlight.delivery_status":delivery,"omp.spotlight.candidate_status":candidate};
 }
-// OMP ranks each part of a multi-file read independently. Keep only its numeric
-// evidence and known score labels. Never serialize the request or a window path.
 function spotlightRanking(original:Record<string,unknown>){
   const windows=original.windows??[original];
   if(!Array.isArray(windows)||windows.length>64)return;
@@ -529,7 +552,6 @@ function spotlightRanking(original:Record<string,unknown>){
   return scores.length?JSON.stringify(scores):undefined;
 }
 const digest=(value:string)=>createHash("sha256").update(value).digest("hex").slice(0,32);
-// Run-local comparison only. Never attach these fingerprints to telemetry.
 function lineKey(line:string){
   const text=line.trim().replace(/^\d+(?:#[A-Z0-9]{1,5})?[|:]\s*/,"");
   return text.length>=8&&text.length<=4096?digest(text):undefined;
@@ -545,7 +567,6 @@ function hiddenLines(text:string,kept:unknown){
     last=range[1];
   }
   const lines=text.split("\n",5000);
-  // Ignore repeated text visible anywhere in the original retained lines.
   const visible=new Set(lines.map((l,i)=>shown.has(i+1)?lineKey(l):undefined));
   for(const [i,line] of lines.entries()){
     if(hidden.size===512)break;
@@ -661,16 +682,12 @@ function localUsage(cfg:Settings, append?:UsageEvent, createExport=false, mainte
     if(!normalized||!Number.isFinite(isoTime(normalized.time)))throw Error();
     append=normalized;
   }
-  // Publish complete owner records so an interrupted writer can be identified by the operator.
   try{publish(lock,`${process.pid}\n`);}
   catch(e:any){
     if(e?.code!=="EEXIST")throw e;
     if(!append)throw new UsageBusy();
-    // Another process may be compacting a large history. Never block the OMP event loop.
     const name=`usage-pending-${spoolKey(append)}.jsonl`, target=join(dir,name);
     const deferred=readdirSync(dir).filter(n=>pendingUsageName.test(n));
-    // A de-duplication check may see two links during another writer's atomic publish.
-    // Only this read tolerates that state; merge/unlink still requires a private single link.
     const alreadyDeferred=()=>{
       const [row]=readUsage(target,retention,Date.now(),true).rows;
       return row&&ledgerKey(row)===ledgerKey(append);
@@ -738,7 +755,6 @@ function localUsage(cfg:Settings, append?:UsageEvent, createExport=false, mainte
       if(data!==stored.source)publish(path,data,0o600,true);
       else if(stamp!==undefined)candidate?.files.set(path,{stamp,expiresAfter:stored.expiresAfter});
       appendCommitted=!!append;
-      // Remove only after committing the deduplicated ledger. A crash can leave a safe repeat.
       for(const name of deferred)unlinkSync(join(dir,name));
       if(!maintenance)rows=stored.rows.filter(v=>v.project===cfg.project);
     }
@@ -754,8 +770,6 @@ function localUsage(cfg:Settings, append?:UsageEvent, createExport=false, mainte
     for(const name of excess){const file=join(dir,name);if(privateState(file))unlinkSync(file);}
     let filename:string|undefined;
     if(createExport){filename="usage-export-"+time.toString(16)+randomBytes(6).toString("hex")+".jsonl";publish(join(dir,filename),encodeUsage(rows));}
-    // Only snapshot metadata for files left unchanged. A new pending row always forces a ledger
-    // rescan; unchanged exports can be skipped independently, but reports always read from disk.
     if(maintenance)maintenance.last=candidate;
     return {rows,filename,write:"stored"};
   }
@@ -800,10 +814,7 @@ export function activate(pi:ExtensionAPI,agent:string){
   }
   bind(pi,cfg,async()=>initial.key,approved,initial.origin,current);
 }
-// Only use an explicit session reference when joining independently rebound agents.
-// A registry label such as "Main" alone cannot distinguish concurrent OMP sessions.
 const activeParents=new Map<string,Span>();
-// Separate dependencies allow tests without real credentials or network access.
 export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promise<string>,allowed:typeof approved,origin:string,current:()=>boolean=()=>true) {
   const instance=cfg.instance;
   if(!cleanId(instance))return;
@@ -855,7 +866,6 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   let dropped=0,cut=0,queued=0,serial=0,advisorToolEvents=0;
   const queue:{wire:string;bytes:number}[]=[];
   let flight:Promise<void>|undefined;
-  // Only OTLP envelopes and synthetic probes need new IDs. Never generate an OMP identity.
   function protocolId(length:16|32,sid?:string,entryId?:string,agentId?:string){
     return createHash("sha256").update(JSON.stringify([instance,sid,entryId,agentId,process.pid,Date.now(),
       String(process.hrtime.bigint()),++serial])).digest("hex").slice(0,length);
@@ -925,11 +935,10 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
     const data:Attr={...fields.get(s),...extra};fields.delete(s);
     let quality:Attr|undefined;
     const encode=()=>{
-      if(s.name==="spotlight.compare"){quality=captureQuality(data);Object.assign(data,quality);}
-      s.attributes=attrs(data);return JSON.stringify(s);
+      if(s.name==="spotlight.compare")quality=captureQuality(data);
+      s.attributes=attrs(quality?{...data,...quality}:data);return JSON.stringify(s);
     };
     let wire=encode(), bytes=Buffer.byteLength(wire)+1;
-    // Bound the final UTF-8 wire size even for heavily escaped strings.
     while(bytes>512000){
       const key=["omp.system_prompt","output.value","input.value","omp.error","omp.spotlight.candidate"]
         .filter(k=>typeof data[k]==="string"&&String(data[k]).length>0)
@@ -944,15 +953,10 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
     if(queued>256000||queue.length>=32)void flush();
     return quality;
   }
-  // Only fixed routing labels and the validated client ID are allowed here.
-  // Credential-independent by construction. All dynamic content still uses attrs().
-  // The cwd and its derived label can differ in an isolated worktree. The
-  // complete opt-in policy, destination and effective identity must match.
   const spillScope=digest(JSON.stringify([instance,origin,cfg.settingsFile,cfg.home,cfg.controlDir,
     cfg.windows,cfg.revision,identity.user,identity.device,cfg.config,cfg.source]));
   let project=cfg.project;
   const service="omp",projectAttribute={stringValue:project};
-  // Use only the OMP release number. A build suffix can contain a private identifier.
   const rawVersion=pi.pi?.VERSION;
   const release=/^((?:0|[1-9]\d{0,3})(?:\.(?:0|[1-9]\d{0,3})){2})(?:\+[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?$/;
   const ompVersion=typeof rawVersion==="string"&&rawVersion.length<=128?release.exec(rawVersion)?.[1]:undefined;
@@ -1059,7 +1063,6 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   }
   function queueMetrics(batch:MetricBatch,healthReport=false){
     if(!batch.count)return;
-    // Array sizes plus the envelope conservatively bound the combined wire size.
     if(pending.size>=8&&healthReport)return;
     const bytes=Buffer.byteLength(JSON.stringify(batch.metrics)),envelope=Buffer.byteLength(JSON.stringify(metricBody([])));
     if(batch.count>metricBatchPoints||bytes+envelope>metricBatchBytes){
@@ -1076,7 +1079,6 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
         metricDrops+=batch.count;alert("metric buffer full");return;
       }
       const group=merge?tail:{...batch,metrics:[],count:0,bytes:envelope,series:new Map<string,MetricSeries>()};
-      // Keep each point and its own attributes/time; never merge different metric descriptors.
       for(const metric of batch.metrics){
         const key=`${metric.name}/${metric.unit}/${"gauge" in metric?"gauge":"delta-monotonic-sum"}`;
         const existing=group.series.get(key);
@@ -1133,17 +1135,15 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   }
   const timer=setInterval(()=>{
     if(!active())return;
+    primary.pollRanks();
+    for(const child of children.values())child.pollRanks();
     void flush();maintain();
-    // OMP can append recap and refresh usage after the last agent_end.
-    // Poll only the current, idle journal. Do not keep a retired context alive.
     const stamp=Date.now();
     const due=lastPulse===undefined||stamp<lastPulse||stamp-lastPulse>=60000;
     const lost=dropped+metricDrops,unconfirmed=uncertain.traces+uncertain.metrics;
     if(pending.size<8&&(due||lost!==reportedDropped||unconfirmed!==reportedUnconfirmed)){
       reportedDropped=lost;reportedUnconfirmed=unconfirmed;
       if(due)lastPulse=stamp;
-      // The listener gauge attests registration only. It says nothing about
-      // the host's warming settings, provider eligibility or decisions.
       recordMetrics({"omp.export.dropped":lost,"omp.export.unconfirmed":unconfirmed,
         "omp.export.cache_listener":1},now());
       if(due&&!primary.run)primary.pollIdle();
@@ -1223,8 +1223,6 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   const outsideRun=["before_agent_start","agent_start","message_end","auto_compaction_start","auto_compaction_end",
     "credential_disabled","goal_updated",
     "session_compact","cache_warming_decision","before_subagent_spawn","retry_fallback_applied","retry_fallback_succeeded"];
-  // Each OMP agent has its own mutable turn, request and tool state. Only the bounded
-  // transport, credential and stop controls are shared across interleaved event streams.
   function makeStream():AgentStream{
   let runCount=0,attempt=1,retrySettled=false,terminal:StopLabel|undefined;
   const recent:string[]=[];
@@ -1238,26 +1236,39 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   let spotlightSession:Record<string,unknown>|undefined;
   let spillSession:SpillSession|undefined;
   let taskRoute:"matched"|"inherited"|"unreported"="unreported";
-  let journalOffset=0,journalTail:string|undefined,journalReady=false;
-  let idleManager:WeakRef<ExtensionContext["sessionManager"]>|undefined;
+  type Cursor={offset:number;tail?:string};
+  const ledgerCursor:Cursor={offset:0},rankCursor:Cursor={offset:0};
+  let journalReady=false,rankBatch=0;
+  let currentManager:WeakRef<ExtensionContext["sessionManager"]>|undefined;
   let sid:string|undefined,agentId:string|undefined,parentAgentId:string|undefined,entryId:string|undefined;
   let agentName:string|undefined,agentKind:string|undefined,agentDepth:number|undefined;
   let run:Span|undefined,turn:Span|undefined,llm:Span|undefined,compact:Span|undefined,retry:Span|undefined;
   let prompt="",system="",fallbackApplied=false;
   let requestedModel:string|undefined,requestId:string|undefined,httpStatus:number|undefined,lastRequest:UsageEvent|undefined;
-  const toolParents=new Map<string,string>(),tools=new Map<string,{span:Span;name:unknown;path?:string;rawTarget?:RawTarget}>();
+  const toolParents=new Map<string,string>(),tools=new Map<string,{span:Span;name:unknown;path?:string;rawTarget?:RawTarget;ranked?:boolean}>();
   let headersAt:number|undefined,requestAt:number|undefined,lastSystem:string|undefined,systemChanged:boolean|undefined;
   function clearRequest(){requestedModel=requestId=undefined;httpStatus=headersAt=requestAt=undefined;}
-  type Follow={parent:Span;dims:Attr;hidden?:Set<string>;tools:number;tokens:number;responses:number;missing:number;usd:number;unpriced:number};
+  type Follow={parent:Pick<Span,"spanId"|"traceId"|"startTimeUnixNano">;dims:Attr;hidden?:Set<string>;
+    tools:number;tokens:number;responses:number;missing:number;usd:number;unpriced:number};
+  type FollowEnd="reread"|"run_end"|"missing_path"|"multiple_targets"|"tool_error"|"capacity"|"interrupted";
   const follow=new Map<string,Follow>(),seenTools=new Set<string>();
-  const rankParents=new Map<string,Span>();
+  let fingerprints=0;
+  const rankParents=new Map<string,Pick<Span,"traceId"|"spanId">>();
   const runStats=()=>({calls:0,failed:0,repeats:0,responses:0,tokens:0,usd:0,unpriced:0,missing:0,
     turns:0,retries:0,peak:0,spawned:0,finalText:false,provider:"",model:"",fallbacks:0});
   let stats=runStats();
-  function finishFollow(item:Follow,text?:string){
-    const s=start("spotlight.followup","CHAIN",item.parent),reread=text!==undefined;
+  function finishFollow(item:Follow,end:FollowEnd,text?:string){
+    fingerprints-=item.hidden?.size??0;
+    const s=start("spotlight.followup","CHAIN",item.parent),reread=end==="reread";
+    const dims={...item.dims,"omp.spotlight.followup.end":end};
+    if(!reread&&end!=="run_end"){
+      const series={"omp.spotlight.followup.censored":1};
+      recordMetrics(series,item.parent.startTimeUnixNano,dims,s.traceId);
+      finish(s,{...dims,...series,"omp.incomplete":true});
+      return;
+    }
     let recovered:number|undefined;
-    if(reread&&item.hidden){
+    if(reread&&text!==undefined&&item.hidden){
       const matches=new Set<string>();
       for(const line of text.split("\n",5000)){
         const key=lineKey(line);if(key&&item.hidden.has(key))matches.add(key);
@@ -1266,15 +1277,28 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
     }
     const series={"omp.spotlight.followup.windows":1,"omp.spotlight.followup.reread":Number(reread),
       "omp.spotlight.followup.comparable":recovered===undefined?undefined:1,
-      "omp.spotlight.followup.recovered_lines":recovered,"omp.spotlight.followup.tools":item.tools,
-      "omp.spotlight.followup.responses":item.responses,"omp.spotlight.followup.tokens":item.missing?undefined:item.tokens,
-      "omp.spotlight.followup.cost_usd":item.unpriced?undefined:item.usd};
+      "omp.spotlight.followup.recovered_lines":recovered,"omp.spotlight.followup.tools":stats.calls-item.tools,
+      "omp.spotlight.followup.responses":stats.responses-item.responses,
+      "omp.spotlight.followup.tokens":stats.missing===item.missing?stats.tokens-item.tokens:undefined,
+      "omp.spotlight.followup.cost_usd":stats.unpriced===item.unpriced?stats.usd-item.usd:undefined};
     for(const [k,v] of Object.entries(series))if(v!==undefined)fields.get(s)![k]=v;
-    recordMetrics(series,item.parent.startTimeUnixNano,item.dims,s.traceId);
-    finish(s,item.dims);
+    recordMetrics(series,item.parent.startTimeUnixNano,dims,s.traceId);
+    finish(s,dims);
+  }
+  function openFollow(parent:Span,dims:Attr,path:string|undefined,hidden:Set<string>|undefined,reason?:FollowEnd){
+    const {spanId,traceId,startTimeUnixNano}=parent;
+    const {calls:tools,tokens,responses,missing,usd,unpriced}=stats;
+    const item:Follow={parent:{spanId,traceId,startTimeUnixNano},dims,tools,tokens,responses,missing,usd,unpriced};
+    if(reason||!path){finishFollow(item,reason??"missing_path");return;}
+    if(follow.size>=128){
+      const first=follow.keys().next().value!;
+      finishFollow(follow.get(first)!,"capacity");follow.delete(first);
+    }
+    if(hidden&&fingerprints+hidden.size<=16384){item.hidden=hidden;fingerprints+=hidden.size;}
+    follow.set(path,item);
   }
   function compareResult(ctx:ExtensionContext,parent:Span,sp:Record<string,unknown>,visible:string,
-    shaped:NonNullable<ReturnType<typeof spotlightResult>>,name:string,details:Record<string,unknown>,path?:string,rawTarget?:RawTarget){
+    shaped:NonNullable<ReturnType<typeof spotlightResult>>,name:string,details:Record<string,unknown>,path?:string,rawTarget?:RawTarget,failed=false){
     const dims={"gen_ai.tool.name":name,...shaped.dims};
     let hidden:Set<string>|undefined;
     if(cfg.config?.spotlightContent===true){
@@ -1298,7 +1322,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
       const delegation=agentKind!=="sub"?"direct":
         !spillSession?.parent||"reason" in comparisonOwner(ctx,sid,spillSession)?"unverified":taskRoute;
       Object.assign(a,shaped.span,dims,{"omp.spotlight.source":source,"omp.spotlight.delegation":delegation});
-      const notice=deliveryNotice(name,details,sp,visible)??columnNotice(name,details,sp,visible,before.text);
+      const notice=deliveryNotice(name,details,sp,visible,before.text,failed)??columnNotice(name,details,sp,visible,before.text);
       if(notice)a["omp.spotlight.delivery_notice"]=notice;
       if(!raw&&(held||shaped.outcome==="applied"))a["omp.spotlight.original_missing_reason"]=before.reason??"empty_artifact";
       if(proposed&&!proposed.text)a["omp.spotlight.candidate_missing_reason"]=proposed.reason??"empty_artifact";
@@ -1322,14 +1346,9 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
         "omp.agent.role":agentKind==="sub"?"sub":"main","omp.spotlight.source":source,
         "omp.spotlight.delegation":delegation},parent.traceId);
     }
-    if(path&&name==="read"&&follow.size<32&&(shaped.outcome==="applied"||shaped.outcome==="held_out")){
-      // Snapshot just the parent reference before finish() attaches encoded content.
-      follow.set(path,{parent:{...parent},dims,hidden,tools:0,tokens:0,responses:0,missing:0,usd:0,unpriced:0});
-    }
+    return hidden;
   }
   function summarizeRun(s:Span,status:CaptureStatus|"unknown",incomplete:boolean){
-    // A lifecycle notification alone is insufficient evidence of a task.
-    // Keep it in omp.runs and out of the evaluation denominator.
     if(status==="unknown"&&!stats.responses)return;
     const done=status==="ok"&&terminal==="stop"&&!incomplete,known=stats.responses>0;
     const outcome=incomplete?"incomplete":terminal??status,role=agentKind==="sub"?"sub":"main";
@@ -1357,8 +1376,6 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
     entryId=readEntry(ctx);
     agentId=hostId(ctx.agent?.id);parentAgentId=hostId(ctx.agent?.parentId);
     agentKind=label(ctx.agent?.kind);agentName=hostId(ctx.agent?.name);agentDepth=num(ctx.agent?.depth);
-    // Shared bindings retain the parent's cfg.cwd. Compare each task's own
-    // directory with the effective route without mutating the shared resource.
     taskRoute="unreported";
     if(agentKind==="sub"&&cfg.config?.spotlightContent&&ctx.cwd)try{
       const local=validationDirectory(canon(ctx.cwd),cfg)?cfg.config.validationProject:cfg.config.project;
@@ -1386,13 +1403,10 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
       else usageState=write==="cleanup failed"?"maintenance incomplete":"ready";
     }catch{reportUsageLoss(false);}
   }
-  // Ranking costs and runtime events are not model usage and never enter the ledger.
   function observeEntry(kind:string,raw:Record<string,unknown>){
     const d=objectFields(raw.data),at=isoTime(raw.timestamp),started=Number.isFinite(at)?String(BigInt(at)*1000000n):now(),trace=run?.traceId;
     const emit=(values:Record<string,number|undefined>,dims:Attr)=>recordMetrics(values,started,dims,trace);
     if(kind==="async-result"){
-      // The foreground tool may have succeeded at starting a job that later
-      // failed. Count delivered results without retaining job IDs or text.
       const jobs=objectFields(raw.details).jobs;
       if(raw.type!=="custom_message"||!Array.isArray(jobs))return;
       const counts={completed:0,cancelled:0,failed:0,nonzero:0};
@@ -1409,8 +1423,6 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
           ...(outcome==="failed"?{"omp.tool.failure_cause":key==="nonzero"?"nonzero_exit":"unknown"}:{})});
       }
     }else if(kind==="shake-delta-v1"){
-      // 19.8.10 journals history rewrites independently of auto-compaction.
-      // Do not walk the edits. They may contain sensitive replacement text.
       if(raw.type!=="custom"||!Array.isArray(d.ops)||!Number.isSafeInteger(d.at))return;
       const m=objectFields(d.marker),method=m.method,trigger=m.trigger;
       const action=method==="shake"||method==="spotlight"?method:"unknown";
@@ -1422,9 +1434,12 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
       const r=objectFields(d.spotlight),calls=num(r.calls)??0;
       const failures=Number.isSafeInteger(r.failures)?num(r.failures)??0:0;
       const dims={"gen_ai.tool.name":label(d.tool)??"unknown","omp.spotlight.use":"shape"};
-      const call=toolId(d.toolCallId),parent=call?rankParents.get(call)??tools.get(call)?.span:undefined;
+      const call=toolId(d.toolCallId),open=call?tools.get(call):undefined;
+      const parent=call?rankParents.get(call)??open?.span:undefined;
+      emit({"omp.spotlight.rank.events":1},{...dims,"omp.spotlight.link":parent?"linked":call?"unmatched":"no_call_id"});
       if(call&&parent){
         rankParents.delete(call);
+        if(open)open.ranked=true;
         const s=start("spotlight.rank","CHAIN",parent);
         const a=fields.get(s)!;
         Object.assign(a,dims,{"gen_ai.tool.call.id":call,"omp.spotlight.rank.calls":calls,"omp.spotlight.rank.failures":failures});
@@ -1442,8 +1457,6 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
       if(!calls&&!failures)return;
       emit({"omp.spotlight.rank.calls":calls,"omp.spotlight.rank.tokens":num(r.tokens),
         "omp.spotlight.rank.cost_usd":num(r.costUsd),"omp.spotlight.rank.duration_ms":num(r.ms)},dims);
-      // A service can return arbitrary codes. Keep the SDK total even if the
-      // breakdown is missing, truncated or internally inconsistent.
       let remaining=failures;
       for(const [cause,value] of Object.entries(objectFields(r.failureCauses)).slice(0,8)){
         if(!remaining)break;
@@ -1475,22 +1488,27 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
       emit({"omp.thinking.changes":1},{"omp.thinking.level":label(raw.thinkingLevel)??"off"});
     }
   }
-  // Start at the current end on activation, and never charge a replayed or discarded turn.
   function pollIdle(){
-    const sessionManager=idleManager?.deref();
+    const sessionManager=currentManager?.deref();
     if(!run&&sid&&journalReady&&sessionManager)journal({sessionManager});
   }
-  function journal(ctx:Pick<ExtensionContext,"sessionManager">,baseline=false){
+  function pollRanks(ctx?:Pick<ExtensionContext,"sessionManager">){
+    if(!run||!journalReady||(!ctx&&!rankBatch&&!rankParents.size&&!tools.size))return;
+    const sessionManager=ctx?.sessionManager??currentManager?.deref();
+    if(sessionManager)journal({sessionManager},false,true);
+  }
+  function journal(ctx:Pick<ExtensionContext,"sessionManager">,baseline=false,ranksOnly=false){
     const manager=ctx.sessionManager;
     if(!manager?.getEntries||!active())return;
-    if(baseline)idleManager=new WeakRef(manager);
     try{
       if(sid&&manager.getSessionId()!==sid)return;
+      currentManager=new WeakRef(manager);
       const entries=manager.getEntries();
-      if(journalOffset>entries.length||entries[journalOffset-1]?.id!==journalTail){
-        journalOffset=0;spotlightSession=undefined;
+      const cursor=ranksOnly?rankCursor:ledgerCursor;
+      if(cursor.offset>entries.length||entries[cursor.offset-1]?.id!==cursor.tail){
+        cursor.offset=0;
+        if(!ranksOnly)spotlightSession=undefined;
       }
-      // Activation restores configuration without rewinding the event cursor or replaying usage.
       if(baseline){
         spotlightSession=undefined;
         for(let i=entries.length-1;i>=0;i--){
@@ -1499,10 +1517,11 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
           spotlightSession=objectFields(raw.data);break;
         }
       }
-      for(;journalOffset<entries.length;journalOffset++){
-        const item=entries[journalOffset],raw=objectFields(item);
+      for(;cursor.offset<entries.length;cursor.offset++){
+        const item=entries[cursor.offset],raw=objectFields(item);
         const asyncResult=raw.type==="custom_message"&&raw.customType==="async-result";
         const kind=raw.type==="custom"||asyncResult?raw.customType:raw.type;
+        if(ranksOnly&&kind!=="spotlight:shape"&&kind!=="spotlight:find")continue;
         if(kind==="spotlight:session"){if(!baseline)spotlightSession=objectFields(raw.data);continue;}
         if(typeof kind!=="string"||!Object.hasOwn(journalKinds,kind)||journalSeen.has(item.id))continue;
         journalSeen.add(item.id);
@@ -1548,12 +1567,16 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
           "omp.auxiliary.duration_ms":durationMs,"omp.auxiliary.ttft_ms":ttftMs},s.startTimeUnixNano,dims,s.traceId);
         finish(s,a,status!=="ok");
       }
-      journalTail=entries.at(-1)?.id;journalReady=true;
+      cursor.tail=entries.at(-1)?.id;
+      if(!ranksOnly)Object.assign(rankCursor,cursor);
+      journalReady=true;rankBatch=0;
     }catch{warnings++;alert("auxiliary usage unavailable");}
   }
   function close(status:CaptureStatus|"unknown", incomplete=false){
-    if(!incomplete)for(const item of follow.values())finishFollow(item);
-    follow.clear();seenTools.clear();rankParents.clear();
+    if(incomplete)pollRanks();
+    const interrupted=incomplete||status==="error"||status==="aborted";
+    for(const item of follow.values())finishFollow(item,interrupted?"interrupted":"run_end");
+    follow.clear();fingerprints=0;seenTools.clear();rankParents.clear();rankBatch=0;
     for(const {span} of tools.values())finish(span,{"omp.incomplete":true},true);
     for(const s of [llm,turn,compact,retry])finish(s,{"omp.incomplete":true},true);
     tools.clear();llm=turn=compact=retry=undefined;
@@ -1570,8 +1593,8 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
     clearRequest();toolParents.clear();
   }
   function discardStream(){
-    unlinkSpills(spillSession);spillSession=undefined;idleManager=undefined;
-    follow.clear();seenTools.clear();rankParents.clear();lastSystem=undefined;systemChanged=undefined;stats=runStats();
+    unlinkSpills(spillSession);spillSession=undefined;currentManager=undefined;rankBatch=0;
+    follow.clear();fingerprints=0;seenTools.clear();rankParents.clear();lastSystem=undefined;systemChanged=undefined;stats=runStats();
     spotlightSession=undefined;approvals.clear();
     unlinkParent();tools.clear();toolParents.clear();run=turn=llm=compact=retry=undefined;prompt=system="";
     attempt=1;retrySettled=false;terminal=undefined;clearRequest();lastRequest=undefined;fallbackApplied=false;
@@ -1582,7 +1605,6 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
       if(!run&&!outsideRun.includes(name))return;
       if(!run&&name==="message_end"&&!("message" in e&&e.message?.role==="user"))return;
       entryId=readEntry(ctx);
-      // OMP dispatches the registered event variant; the table erases the per-name overload.
       fn(e as Extract<ExtensionEvent,{type:K}>,ctx);
     };
   }
@@ -1663,7 +1685,6 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
     if(m.role!=="assistant")return;
     const s=llm||start("llm.chat","LLM",turn||run,true,e),a:Attr={"gen_ai.operation.name":"chat"};
     if(entryId)a["omp.entry.id"]=entryId;
-    // OMP explicitly flags both tokens and its calculated cost as unknown in this case.
     const u=m.usage?.tokensMissing?undefined:m.usage, price=u?.cost;
     if(m.usage?.tokensMissing)a["omp.tokens_missing"]=true;
     const i=num(u?.input),o=num(u?.output),r=num(u?.cacheRead),w=num(u?.cacheWrite),cost=num(price?.total);
@@ -1684,7 +1705,6 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
     const responseId=hostId(m.responseId),upstreamModel=label(m.upstreamModel),upstreamProvider=label(m.upstreamProvider);
     const serviceTier=label(m.serviceTier),promptVersion=cfg.config?.promptVersion;
     const requested=requestedModel??label(ctx?.model?.id)??model;
-    // As in OMP, a promoted fallback model wins over a signature naming the original request.
     const served=model&&requested!==model?model:upstreamModel??model;
     Object.assign(a,attributesForIds({"omp.prompt.version":promptVersion,"llm.model_name":model,
       "gen_ai.request.model":requested,"gen_ai.response.model":served,"gen_ai.response.request_id":req,
@@ -1735,11 +1755,6 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
     if(cost===undefined)stats.unpriced++;
     const mergeLabel=(old:string,v="unknown")=>!old||old===v?v:"mixed";
     stats.provider=mergeLabel(stats.provider,provider);stats.model=mergeLabel(stats.model,requested);
-    for(const item of follow.values()){
-      item.tokens+=total??0;item.usd+=cost??0;item.responses++;
-      if(total===undefined)item.missing++;
-      if(cost===undefined)item.unpriced++;
-    }
     a["omp.llm.duration_ms"]=durationMs;
     const rate=o!==undefined&&durationMs>0?o*1000/durationMs:undefined;
     if(rate!==undefined)a["omp.llm.tokens_per_second"]=rate;
@@ -1767,8 +1782,6 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
       "omp.cache.read_miss":r!==undefined&&i!==undefined&&i+r+(w??0)>0?Number(r===0):undefined};
     systemChanged=undefined;
     for(const [key,v] of Object.entries(observed))if(v!==undefined)a[key]=series[key]=v;
-    // Counterfactual cost uses the same model's observed unit price. Unknown
-    // cache charges, zero uncached input and unpriced responses stay unknown.
     const unitCost=i&&num(price?.input)!==undefined?price!.input/i:undefined;
     if(unitCost!==undefined&&Number.isFinite(unitCost)&&r!==undefined&&w!==undefined&&
       (!r||num(price?.cacheRead)!==undefined)&&(!w||num(price?.cacheWrite)!==undefined)){
@@ -1778,14 +1791,12 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
         a["omp.cache.charges_usd"]=series["omp.cache.charges_usd"]=charge;
       }
     }
-    // These server meters are independent of the token-price estimate, even with no token frame.
     const metering={"omp.billing.aiu_nano":num(m.usage?.aiu?.nano),"omp.billing.aiu_missing":m.usage?.aiuMissing?1:undefined,
       "omp.billing.premium_requests":num(m.usage?.premiumRequests),"omp.billing.credits":num(m.usage?.credits?.cost),
       "omp.billing.credits_committed":num(m.usage?.credits?.committedCost),"omp.billing.acu":num(m.usage?.credits?.acuCost),
       "omp.server.web_search":num(u?.server?.webSearch),"omp.server.web_fetch":num(u?.server?.webFetch),
       "omp.tokens.cache_write_5m":num(u?.cttl?.ephemeral5m),"omp.tokens.cache_write_1h":num(u?.cttl?.ephemeral1h)};
     for(const [key,value] of Object.entries(metering))if(value!==undefined)a[key]=series[key]=value;
-    // The reported total is authoritative. Components are optional and never added to it.
     for(const [field,name] of [["input","input_uncached"],["output","output"],["cacheRead","cache_read"],["cacheWrite","cache_write"]] as const){
       const value=num(price?.[field]);
       if(value===undefined)continue;
@@ -1825,7 +1836,6 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
         recordMetrics({"omp.tools.repeated":1},s.startTimeUnixNano,{"gen_ai.tool.name":label(name)??"unknown"},s.traceId);
       }else if(seenTools.size<512)seenTools.add(key);
     }
-    for(const item of follow.values())item.tools++;
     const rawTarget=path&&cfg.config?.spotlightContent===true?rawReadTarget(String(input.path)):undefined;
     tools.set(e.toolCallId,{span:s,name,path,rawTarget});
   });
@@ -1846,17 +1856,32 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
       failure["omp.tool.failure_cause"]=bash&&details.timedOut===true?"timeout":nonzero?"nonzero_exit":"unknown";
       if(nonzero)fields.get(s)!["omp.tool.exit_code"]=code;
     }
-    if(entry.path&&!failed){
-      const previous=follow.get(entry.path);
-      if(previous){follow.delete(entry.path);finishFollow(previous,visible);}
+    const valid=!failed&&entry.name===name;
+    const multiple=details.displayReadTargets!==undefined;
+    const source=objectFields(objectFields(details.meta).source);
+    const resolved=details.resolvedPath??(source.type==="path"?source.value:undefined);
+    const path=name==="read"&&valid&&!multiple
+      ?typeof resolved==="string"&&resolved.length>0&&resolved.length<=4096?digest(resolved):entry.path
+      :undefined;
+    if(path){
+      const previous=follow.get(path);
+      if(previous){follow.delete(path);finishFollow(previous,"reread",visible);}
     }
     if(shaped){
       const call=toolId(e.toolCallId);
-      if(call&&rankParents.size<256)rankParents.set(call,{...s});
+      if(call&&!entry.ranked)rankParents.set(call,{traceId:s.traceId,spanId:s.spanId});
       Object.assign(fields.get(s)!,shaped.span);
-      recordMetrics(shaped.metrics,s.startTimeUnixNano,{"gen_ai.tool.name":name,...shaped.dims},s.traceId);
-      const valid=!failed&&entry.name===name;
-      compareResult(ctx,s,sp,visible,shaped,name,valid?details:{},valid?entry.path:undefined,entry.rawTarget);
+      const eligible=name==="read"&&(shaped.outcome==="applied"||shaped.outcome==="held_out");
+      const dims={"gen_ai.tool.name":name,...shaped.dims};
+      recordMetrics(shaped.metrics,s.startTimeUnixNano,dims,s.traceId);
+      const hidden=compareResult(ctx,s,sp,visible,shaped,name,valid||bash?details:{},valid?entry.path:undefined,entry.rawTarget,failed);
+      if(eligible){
+        const plain=shaped.metrics["omp.spotlight.plain_tokens"];
+        const size=plain<=1024?"small":plain<=4096?"medium":plain<=16384?"large":"very_large";
+        const cohort={...dims,"omp.agent.role":agentKind==="sub"?"sub":"main","omp.spotlight.page_size":size};
+        recordMetrics({"omp.spotlight.followup.eligible":1},s.startTimeUnixNano,cohort,s.traceId);
+        openFollow(s,cohort,path,hidden,!valid?"tool_error":multiple?"multiple_targets":undefined);
+      }
     }
     addText(s,"output.value",visible);
     const duration=Math.max(0,Date.now()-Number(BigInt(s.startTimeUnixNano)/1000000n));
@@ -1864,8 +1889,9 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
       "omp.bash.background_launches":background?1:undefined},
       s.startTimeUnixNano,{"gen_ai.tool.name":name,...failure},s.traceId);
     finish(s,{"tool.name":name,"gen_ai.operation.name":"execute_tool","gen_ai.tool.name":name,"omp.tool.duration_ms":duration,...failure},failed);
+    if((shaped||name==="find")&&++rankBatch>=32)pollRanks(ctx);
   });
-  listen("turn_end",()=>{finish(turn);turn=undefined;});
+  listen("turn_end",(_e,ctx)=>{pollRanks(ctx);finish(turn);turn=undefined;});
   function contextTokens(ctx:ExtensionContext){
     try{return num(ctx.getContextUsage?.()?.tokens);}catch{return undefined;}
   }
@@ -1873,7 +1899,6 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
     compact=start("agent.compact","CHAIN",run);
     const a=fields.get(compact)!;
     Object.assign(a,attributesForIds({"omp.compaction.reason":label(e.reason),"omp.compaction.action":label(e.action)}));
-    // OMP's elision paths normally finish without a compaction entry.
     if(e.action==="spotlight"||e.action==="shake"){
       const before=contextTokens(ctx);
       if(before!==undefined){
@@ -1919,8 +1944,6 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
     if(!compact){measureCompact(c,ctx);recordMetrics({"omp.compactions":1},c.startTimeUnixNano,{},c.traceId);finish(c);}
   });
   listen("auto_compaction_end",(e,ctx)=>{
-    // OMP puts both informational fallback notices and failures in errorMessage.
-    // Recognize only the exact benign cases. Preserve unfamiliar errors.
     const action=label(e.action)??"unknown",elision=action==="shake"||action==="spotlight";
     const message=e.errorMessage;
     const empty=e.skipped&&((elision&&message==="Auto-"+action+" found nothing eligible to drop; trying the next preferred compaction method.")||
@@ -1950,9 +1973,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   });
   listen("auto_retry_end",e=>{
     finish(retry,{"omp.retry.recovered":e.success===true},e.success!==true);retry=undefined;
-    // A recovery notification is advisory; the next terminal assistant message wins.
     if(e.success===true){
-      // OMP can report recovery before delivering message_end for the successful attempt.
       if(terminal==="error"||terminal==="aborted"){terminal=undefined;retrySettled=true;}
       else attempt=1;
     }else if(terminal===undefined)terminal="error";
@@ -1988,7 +2009,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
     recordMetrics({"omp.agents.spawned":1},s.startTimeUnixNano,{},s.traceId);
   });
   listen("agent_end",(e,ctx)=>{
-    if(e.willContinue===true)return;
+    if(e.willContinue===true){pollRanks(ctx);return;}
     const messages=Array.isArray(e.messages)?e.messages:[];
     let outcome=terminal;
     for(let i=messages.length-1;i>=0;i--){
@@ -2016,7 +2037,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
     }
     close(outcome==="error"||outcome==="aborted"?outcome:outcome==="toolUse"?"aborted":outcome?"ok":"unknown");void flush();
   });
-  return {handlers,identify,journal,pollIdle,close,discard:discardStream,recent,
+  return {handlers,identify,journal,pollIdle,pollRanks,close,discard:discardStream,recent,
     parallel:(count:number)=>{stats.peak=Math.max(stats.peak,count);},
     get agentId(){return agentId;},get agentKind(){return agentKind;},get run(){return run;},
     get sid(){return sid;},get usage(){return usage;},get runCount(){return runCount;},get lastRequest(){return lastRequest;}};
@@ -2070,7 +2091,6 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
     const child=childId(ctx),stream=child?children.get(child):primary;
     if(active()&&stream){stream.close("aborted",true);stream.discard();stream.identify(ctx);}
   });
-  // register only observer handlers: never return an override to a provider, tool or cache hook.
   const observe=pi.on.bind(pi) as unknown as (name:string,observer:Observation)=>void;
   for(const name of Object.keys(primary.handlers)){
     observe(name,(e,ctx)=>{
@@ -2109,7 +2129,6 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   const state=()=>active()?"active":("off ("+reasonOff+")");
   const tell=(ctx:ExtensionContext,message:string,level:"info"|"warning"|"error"="info")=>ctx.ui.notify(message,level);
   function nativeState(){
-    // Detection is deliberately advisory: the extension does not own the process-wide SDK.
     if(process.env.OTEL_SDK_DISABLED?.toLowerCase()==="true"||process.env.OTEL_TRACES_EXPORTER==="none")return "disabled by environment";
     const hint=process.env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT||process.env.OTEL_EXPORTER_OTLP_ENDPOINT?
       "endpoint configured":"not detected in environment";
@@ -2197,7 +2216,6 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
         ?[...new Set([lastTrace,...primary.recent])].filter(hexId)
         :action.parameter==="days"?["1","7","14","30","90"]:Object.keys(action.modes??{});
       const matches=choices.filter(choice=>choice.startsWith(part));
-      // OMP replaces the entire argument prefix, not just its last word.
       return matches.length?matches.map(choice=>({value:`${name} ${choice}`,label:choice,
         description:action.modes?.[choice]??action.description})):null;
     },
