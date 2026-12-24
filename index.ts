@@ -11,9 +11,14 @@ import { Buffer } from "node:buffer";
 type Attr = Record<string,string|number|boolean>;
 type Span = {traceId:string;spanId:string;parentSpanId?:string;name:string;kind:number;startTimeUnixNano:string;endTimeUnixNano?:string;attributes?:unknown[];status?:{code:number;message?:string}};
 type Observation=(event:ExtensionEvent,ctx:ExtensionContext)=>void;
-type RunRef=Pick<Span,"traceId"|"spanId">&{session?:string};
+type Receipt={state:JobState;source:JobSource;at:number;settledAtMs:number;durationMs:number;exitCode?:number;timedOut:boolean};
+type Ticket={hash:string;stamp:number;at:number;result?:Receipt};
+type RunRef=Pick<Span,"traceId"|"spanId">&{session?:string;handoffs?:Set<Ticket>};
+type JobSource="async"|"wait"|"cancel"|"bash"|"proc";
+type JobState="completed"|"failed"|"cancelled";
+type JobContext=Pick<ExtensionContext,"sessionManager">&Partial<Pick<ExtensionContext,"getAsyncJobSnapshot">>;
 type AgentStream={
- parallel:(count:number)=>void;
+ parallel:(count:number)=>void;owns:(ctx:ExtensionContext)=>boolean;sampleFollow:()=>void;
  advisor:Observation;
  handlers:Record<string,Observation>;identify:(ctx:ExtensionContext)=>void;close:(status:CaptureStatus,incomplete?:boolean)=>void;
  journal:(ctx:ExtensionContext,baseline?:boolean)=>void;pollIdle:()=>void;pollRanks:()=>void;
@@ -507,6 +512,7 @@ function deliveryNotice(cwd:string,name:string,details:Record<string,unknown>,sp
   if(!failed&&tail.startsWith(prefix)){
   const rest=tail.slice(prefix.length);
   if(details.backgroundJobs!==undefined)return jobNotice(details.backgroundJobs,rest);
+  if(rest==="[shell busy; state not kept]")return "shell_busy";
   if(cwd&&!/[\r\n]/.test(cwd)&&["cwd → "+cwd,"cwd → "+cwd+", set -e off","set -e off"]
   .some(x=>rest==="[next call: "+x+"]"))return "shell_reset";
   }
@@ -525,9 +531,10 @@ function deliveryNotice(cwd:string,name:string,details:Record<string,unknown>,sp
 function readPaging(details:Record<string,unknown>,sp:Record<string,unknown>,visible:string,size:number,raw?:string){
  if(!Number.isSafeInteger(size)||size>=visible.length||visible.length-size>512)return;
  const tail=visible.slice(size),input=num(sp.inChars);
- const page=readPage(details);
+ const page=readPage(details,sp,raw);
  if(!page||!input||tail!=="\n\n["+page.text+"]")return;
  if(sp.plainChars===input+tail.length)return page;
+ if(page.byteArtifact)return;
  const display=objectFields(details.displayContent),original=objectFields(sp.original),rows=display.lineNumbers;
  const plain=num(sp.plainChars);
  if(raw&&raw.length===input&&raw===display.text&&plain&&plain<input&&Number.isSafeInteger(plain)&&
@@ -547,7 +554,15 @@ function byteLabel(value:unknown){
   if(Number(n.toFixed(1))<1024||unit==="GB")return n.toFixed(1)+unit;
  }
 }
-function readPage(details:Record<string,unknown>){
+function urlBytePage(details:Record<string,unknown>,sp:Record<string,unknown>|undefined,raw:string|undefined,
+ first:number,last:number,bytes:number,totalBytes:number){
+ const url=objectFields(objectFields(details.meta).source).value,original=objectFields(sp?.original);
+ return details.kind==="url"&&details.truncated===true&&typeof url==="string"&&url===details.finalUrl&&
+  /^https?:\/\/[^\s/]/i.test(url)&&first===1&&last<300&&bytes<=50*1024&&totalBytes>50*1024&&
+  original.start===first&&original.lines===last&&!!raw&&raw.length===sp?.inChars&&raw.length<=bytes&&
+  Buffer.byteLength(raw)===bytes&&raw.split("\n",last+1).length===last;
+}
+function readPage(details:Record<string,unknown>,sp?:Record<string,unknown>,raw?:string){
  const meta=objectFields(details.meta),t=objectFields(meta.truncation),range=objectFields(t.shownRange);
  const first=num(range.start),last=num(range.end),total=num(t.totalLines);
  if(t.direction!=="head"||t.partialLine||t.artifactElidedBytes!=null||
@@ -558,12 +573,16 @@ function readPage(details:Record<string,unknown>){
   const bytes=num(t.outputBytes),budget=num(t.maxBytes??t.outputBytes),source=num(t.totalBytes);
   const label=byteLabel(budget);
   if(!label||!bytes||!budget||!source||![bytes,source].every(Number.isSafeInteger)||bytes>budget||bytes>=source)return;
+  if(t.artifactId!=null){
+  if(source<=budget||t.elidedBytes!=null||t.elidedLines!=null||meta.artifactError!=null)return;
+  if(t.maxBytes!==budget&&(t.maxBytes!==undefined||!urlBytePage(details,sp,raw,first,last,bytes,source)))return;
+  }
   limit=" ("+label+" limit)";
  }else if(t.truncatedBy!=="lines")return;
  const artifact=t.artifactId;
  if(artifact!=null&&(typeof artifact!=="string"||!/^(0|[1-9]\d{0,9})$/.test(artifact)||
-  objectFields(meta.source).type!=="url"||t.truncatedBy!=="lines"))return;
- return {first,last,total,artifact,text:"Showing lines "+first+"-"+last+" of "+total+limit+". Use :"+(last+1)+"- to continue"+
+  objectFields(meta.source).type!=="url"))return;
+ return {first,last,total,artifact,byteArtifact:artifact!=null&&t.truncatedBy==="bytes",text:"Showing lines "+first+"-"+last+" of "+total+limit+". Use :"+(last+1)+"- to continue"+
   (artifact?". Read local://"+artifact+".log for full output":"")};
 }
 function columnNotice(name:string,details:Record<string,unknown>,sp:Record<string,unknown>,visible:string,raw?:string){
@@ -578,7 +597,7 @@ function columnNotice(name:string,details:Record<string,unknown>,sp:Record<strin
   visible.length<=size||visible.length-size>512)return;
  let base:string,cap="whole";
  const page=meta.truncation!=null?readPage(details):undefined;
- if(meta.truncation!=null&&!page)return;
+ if(meta.truncation!=null&&(!page||page.byteArtifact))return;
  const whole=name==="read"&&plain<input&&original.start===1&&original.lines===details.totalLines;
  if(!whole&&plain!==input+visible.length-size)return;
  if(name==="eval"){
@@ -621,7 +640,38 @@ function columnNotice(name:string,details:Record<string,unknown>,sp:Record<strin
   " to read line "+first+" "+cap+rest;
  if(visible.slice(size)==="\n\n["+prefix+notice+"]")return page?"paging_columns":"columns";
 }
-function captureQuality(a:Attr,bufferFull=false):Attr{
+const readDigest=(s:string)=>createHash("sha256").update(s,"utf16le").digest("hex");
+function readProof(text:string){
+ if(!text||text.length>262144)return;
+ let end=text.length;
+ while(end&&(text[end-1]==="\r"||text[end-1]==="\n"))end--;
+ const final=end<text.length,body=text.slice(0,end),crlf=body.includes("\r\n");
+ return {units:text.length,exact:readDigest(text),
+  breaks:final?readDigest(body):undefined,lf:crlf?readDigest(text.replaceAll("\r\n","\n")):undefined,
+  both:final&&crlf?readDigest(body.replaceAll("\r\n","\n")):undefined};
+}
+type ReadProof=ReturnType<typeof readProof>;
+function shortRead(sp:Record<string,unknown>,details:Record<string,unknown>,visible:string,result:ReadProof){
+ const held=sp.holdout===true,expected=num(held?sp.plainChars:sp.outChars);
+ if(!expected||!Number.isSafeInteger(expected)||!visible||visible.length>=expected)return;
+ if(visible.length>262144)return "unknown_short";
+ const key=readDigest(visible);
+ const changed=(ref:ReadProof,stage:string)=>{
+  if(ref?.units!==expected)return;
+  if(key===ref.breaks)return stage+"_final_breaks";
+  if(key===ref.lf)return stage+"_crlf";
+  if(key===ref.both)return stage+"_crlf_final";
+ };
+ if(result?.units===expected)return changed(result,"result")??"result_changed";
+ const display=held&&objectFields(details.displayContent).text;
+ if(typeof display==="string"&&display.length===expected){
+  const match=changed(readProof(display),"display");
+  if(match)return match;
+ }
+ if(Buffer.byteLength(visible)===expected)return "utf8_length_match";
+ return result?.exact===key?"already_short":"unknown_short";
+}
+function captureQuality(a:Attr,bufferFull=false,diagnostic?:string):Attr{
  const outcome=a["omp.spotlight.outcome"],held=outcome==="held_out";
  if(!held&&outcome!=="applied")return {};
  const status=(key:string,length:string,missing?:string)=>{
@@ -640,7 +690,7 @@ function captureQuality(a:Attr,bufferFull=false):Attr{
   if(delivery==="length_mismatch"||delivery==="ok")delivery="ok_"+notice;
  }
  if(original==="length_mismatch"&&a["omp.spotlight.source_notice"]==="conflict")original="ok_conflict";
- const recognized=notice==="shell_reset"||notice==="running_deadline";
+ const recognized=notice==="shell_busy"||notice==="shell_reset"||notice==="running_deadline";
  if(delivery==="length_mismatch"&&notice&&!recognized)delivery="ok_"+notice;
  let candidate=held?status("omp.spotlight.candidate","outChars","omp.spotlight.candidate_missing_reason"):"not_applicable";
  if(candidate==="ok"&&a["omp.spotlight.candidate_source"]==="raw_reconstructed")candidate="reconstructed";
@@ -653,7 +703,8 @@ function captureQuality(a:Attr,bufferFull=false):Attr{
  return {"omp.spotlight.capture":full?"full":"incomplete","omp.spotlight.original_status":original,
   "omp.spotlight.text_status":textStatus,
   "omp.spotlight.notice_status":recognized?"recognized":notice?"verified":delivery==="length_mismatch"?"unrecognized":"none",
-  ...attributesForIds({"omp.spotlight.delivery_difference":difference}),
+  ...attributesForIds({"omp.spotlight.delivery_difference":difference,"omp.spotlight.delivery_notice":typeof notice==="string"?notice:undefined,
+  "omp.spotlight.delivery_diagnostic":difference==="short"?diagnostic:undefined}),
   "omp.spotlight.delivery_status":delivery,"omp.spotlight.candidate_status":candidate};
 }
 function spotlightRanking(original:Record<string,unknown>){
@@ -749,7 +800,7 @@ function publish(path:string,data:string,mode=0o600,replace=false){
   if(mode!==0o600&&process.platform!=="win32")fchmodSync(fd,mode);
   }finally{closeSync(fd);}
   if(replace)renameSync(tmp,path);
-  else linkSync(tmp,path); // Publish a complete file while refusing to overwrite another writer.
+  else linkSync(tmp,path);
  }finally{if(statOrMissing(tmp))unlinkSync(tmp);}
 }
 function normalizeUsage(v:any){
@@ -784,7 +835,8 @@ function readUsage(path:string,retention:number,time:number,allowPublishing=fals
   if(seen.has(key))continue;
   seen.add(key);rows.push(row);
   if(at+retention<expiresAfter)expiresAfter=at+retention;
-  }catch{} // Incomplete/malformed lines never become report fields.
+  }catch{
+  }
  }
  return {source,rows,expiresAfter};
 }
@@ -978,7 +1030,10 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
  function discard(){
   cancellation.abort();cancellation=new AbortController();
   dropped+=queue.length;queue.length=0;queued=0;
-  metricDrops+=metricBacklogPoints;metricBacklog.length=0;metricBacklogPoints=metricBacklogBytes=0;
+  metricBacklog.length=0;
+  for(const budget of [standardBudget,windowBudget]){
+  metricDrops+=budget.points;budget.points=budget.bytes=0;
+  }
   fields=new WeakMap();probeId="";
   for(const child of children.values())child.discard();
   children.clear();primary.discard();
@@ -1068,7 +1123,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   return suffix(a["gen_ai.operation.name"]==="judgment"?"judgment":"chat",a["gen_ai.request.model"]);
   return operation;
  }
- function finish(s:Span|undefined,extra:Attr={},failed=false){
+ function finish(s:Span|undefined,extra:Attr={},failed=false,diagnostic?:string){
   if(!s||!fields.has(s))return;
   s.endTimeUnixNano??=now();s.status??={code:failed?2:1};
   const data:Attr={...fields.get(s),...extra,"omp.operation":s.name};fields.delete(s);
@@ -1084,7 +1139,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   const reason=llm&&stopLabel(stop)?stop==="toolUse"?"tool_calls":stop==="aborted"?"error":stop:undefined;
   let quality:Attr|undefined;
   const encode=()=>{
-  if(s.name==="spotlight.compare")quality=captureQuality(data);
+  if(s.name==="spotlight.compare")quality=captureQuality(data,false,diagnostic);
   s.attributes=attrs(quality?{...data,...quality}:data);
   if(reason)s.attributes.push({key:"gen_ai.response.finish_reasons",value:{arrayValue:{values:[{stringValue:reason}]}}});
   return JSON.stringify({...s,name});
@@ -1183,12 +1238,13 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
  type MetricPoint={asDouble:number;attributes:WireAttribute[];timeUnixNano:string;startTimeUnixNano?:string};
  type MetricSeries={name:string;unit:string}&({gauge:{dataPoints:MetricPoint[]}}|
   {sum:{aggregationTemporality:1;isMonotonic:true;dataPoints:MetricPoint[]}});
- type MetricBatch={metrics:MetricSeries[];count:number;authorized?:()=>boolean;terminal?:boolean};
- type QueuedMetrics=MetricBatch&{bytes:number;series:Map<string,MetricSeries>};
+ type Budget={points:number;bytes:number;maxPoints:number;maxBytes:number};
+ type MetricBatch={metrics:MetricSeries[];count:number;authorized?:()=>boolean;terminal?:boolean;budget?:Budget};
+ type QueuedMetrics=MetricBatch&{bytes:number;series:Map<string,MetricSeries>;budget:Budget};
  const metricBacklog:QueuedMetrics[]=[];
- let metricBacklogPoints=0,metricBacklogBytes=0;
  const metricBatchPoints=128,metricBatchBytes=96*1024;
- const metricBufferPoints=1024,metricBufferBytes=768*1024;
+ const standardBudget:Budget={points:0,bytes:0,maxPoints:1024,maxBytes:768*1024};
+ const windowBudget:Budget={points:0,bytes:0,maxPoints:128*12,maxBytes:2*1024*1024};
  const terminalReservePoints=64,terminalReserveBytes=64*1024;
  function metricAttributes(dims:Attr,traceId?:string){
   return attrs({"user.id":identity.user,"omp.runtime":runtime,"host.name":identity.device,"omp.project":project,...dims,
@@ -1202,7 +1258,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   const rate=name.endsWith("tokens_per_second");
   const unit=rate?"{token}/s":name.endsWith("_ms")?"ms":name.includes("usd")?"USD":name.includes("tokens")&&!name.endsWith(".missing")?"{token}":"1";
   const point={asDouble:value,attributes,timeUnixNano:time};
-  const gauge=rate||name.endsWith("_ms")||name==="omp.run.parallel_peak"||name==="omp.bash.background_open"||/^omp\.(?:context|session|export)\./.test(name)||
+  const gauge=rate||name.endsWith("_ms")||name==="omp.run.parallel_peak"||name==="omp.bash.background_open"||name==="omp.spotlight.followup.pending"||/^omp\.(?:context|session|export)\./.test(name)||
   /^omp\.cache\.(?:warm_cost_usd|compact_cost_usd|miss_cost_usd|spent_usd|continuation_probability)$/.test(name);
   metrics.push({name,unit,...(gauge?{gauge:{dataPoints:[point]}}:{sum:{aggregationTemporality:1,isMonotonic:true,dataPoints:[{...point,startTimeUnixNano:startTime}]}})});
   }
@@ -1211,7 +1267,8 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
  function recordMetrics(values:Record<string,number|undefined>,started:string,dims:Attr={},traceId?:string,terminal=false){
   if(!Object.values(values).some(v=>v!==undefined))return;
   const metrics=metricSeries(values,metricAttributes(dims,traceId),now(),started);
-  queueMetrics({metrics,count:metrics.length,terminal},values["omp.export.dropped"]!==undefined);
+  const budget=values["omp.spotlight.followup.windows"]||values["omp.spotlight.followup.censored"]?windowBudget:standardBudget;
+  queueMetrics({metrics,count:metrics.length,terminal,budget},values["omp.export.dropped"]!==undefined);
  }
  function queueMetrics(batch:MetricBatch,healthReport=false){
   if(!batch.count)return;
@@ -1221,16 +1278,17 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   if(!healthReport){metricDrops+=batch.count;alert("metric batch too large");}return;
   }
   if(pending.size>=8){
-  const pointLimit=metricBufferPoints+(batch.terminal?terminalReservePoints:0);
-  const byteLimit=metricBufferBytes+(batch.terminal?terminalReserveBytes:0);
+  const budget=batch.budget??standardBudget;
+  const pointLimit=budget.maxPoints+(batch.terminal?terminalReservePoints:0);
+  const byteLimit=budget.maxBytes+(batch.terminal?terminalReserveBytes:0);
   const tail=metricBacklog.at(-1);
-  const merge=tail&&tail.authorized===batch.authorized&&!!tail.terminal===!!batch.terminal&&
+  const merge=tail&&tail.budget===budget&&tail.authorized===batch.authorized&&!!tail.terminal===!!batch.terminal&&
   tail.count+batch.count<=metricBatchPoints&&tail.bytes+bytes<=metricBatchBytes;
   const added=bytes+(merge?0:envelope);
-  if(metricBacklogPoints+batch.count>pointLimit||metricBacklogBytes+added>byteLimit){
+  if(budget.points+batch.count>pointLimit||budget.bytes+added>byteLimit){
   metricDrops+=batch.count;alert("metric buffer full");return;
   }
-  const group=merge?tail:{...batch,metrics:[],count:0,bytes:envelope,series:new Map<string,MetricSeries>()};
+  const group=merge?tail:{...batch,budget,metrics:[],count:0,bytes:envelope,series:new Map<string,MetricSeries>()};
   for(const metric of batch.metrics){
   const key=`${metric.name}/${metric.unit}/${"gauge" in metric?"gauge":"delta-monotonic-sum"}`;
   const existing=group.series.get(key);
@@ -1240,7 +1298,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   }
   group.count+=batch.count;group.bytes+=bytes;
   if(!merge)metricBacklog.push(group);
-  metricBacklogPoints+=batch.count;metricBacklogBytes+=added;return;
+  budget.points+=batch.count;budget.bytes+=added;return;
   }
   sendMetrics(batch,healthReport);
  }
@@ -1253,7 +1311,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   pending.delete(task);
   while(metricBacklog.length&&pending.size<8){
   const next=metricBacklog.shift()!;
-  metricBacklogPoints-=next.count;metricBacklogBytes-=next.bytes;sendMetrics(next);
+  next.budget.points-=next.count;next.budget.bytes-=next.bytes;sendMetrics(next);
   }
   });
   pending.add(task);
@@ -1298,7 +1356,11 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   if(due)lastPulse=stamp;
   recordMetrics({"omp.export.dropped":lost,"omp.export.unconfirmed":unconfirmed,
   "omp.export.cache_listener":1},now());
-  if(due&&!primary.run)primary.pollIdle();
+  if(due){
+  primary.sampleFollow();
+  for(const child of children.values())child.sampleFollow();
+  if(!primary.run)primary.pollIdle();
+  }
   }
  },1500);timer.unref?.();
  function sessionTotals(ctx:ExtensionContext){
@@ -1444,11 +1506,11 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
  }
  let requestedModel:string|undefined,requestId:string|undefined,httpStatus:number|undefined,lastRequest:UsageEvent|undefined;
  type RankEvidence={status?:"scored"|"failed"|"zero_calls"|"unknown"};
- type ReadObservation={ordinal:number;batch?:string;bounds?:Bounds;raw?:boolean;delivered?:number};
- const toolParents=new Map<string,string>(),tools=new Map<string,{span:Span;read:ReadObservation;name:unknown;path?:string;rawTarget?:RawTarget;rank:RankEvidence}>();
+ type ReadObservation={ordinal:number;batch?:string;bounds?:Bounds;raw?:boolean;delivered?:number;plain?:number};
+ const toolParents=new Map<string,string>(),tools=new Map<string,{span:Span;read:ReadObservation;name:unknown;path?:string;rawTarget?:RawTarget;proof?:ReadProof;rank:RankEvidence}>();
  let headersAt:number|undefined,requestAt:number|undefined,lastSystem:string|undefined,systemChanged:boolean|undefined;
  function clearRequest(){requestedModel=requestId=undefined;httpStatus=headersAt=requestAt=undefined;}
- type Follow={read:ReadObservation;parent:Pick<Span,"spanId"|"traceId"|"startTimeUnixNano">;dims:Attr;rank:RankEvidence;hidden?:Set<string>;
+ type Follow={opened:number;read:ReadObservation;parent:Pick<Span,"spanId"|"traceId"|"startTimeUnixNano">;dims:Attr;rank:RankEvidence;hidden?:Set<string>;
   tools:number;tokens:number;responses:number;missing:number;usd:number;unpriced:number};
  type FollowEnd="reread"|"run_end"|"missing_path"|"multiple_targets"|"tool_error"|"capacity"|"interrupted";
  const follow=new Map<string,Follow>(),seenTools=new Set<string>();
@@ -1467,7 +1529,11 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   job:string;at:number};
  type Retired="expired"|"capacity"|"ambiguous"|"cancelled"|"unconfirmed"|"resolved";
  const launches=new Map<string,Launch>(),retired=new Map<string,Retired>();
- type PendingJob=Launch&{call:string;fenced:boolean};
+ let handoffs=new Set<Ticket>(),parentJobs:Set<Ticket>|undefined;
+ type PendingJob=Launch&{call:string;fenced:boolean;lane:LaneIdentity;ticket?:Ticket;box?:Set<Ticket>};
+ function snapshot(ctx:JobContext){
+  try{return ctx.getAsyncJobSnapshot?.();}catch{return;}
+ }
  const pendingJobs=new Map<string,PendingJob>(),generations=new Set<string>();
  let openJobs=0;
  function sampleJobs(){
@@ -1475,13 +1541,37 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   openJobs=pendingJobs.size;
   recordMetrics({"omp.bash.background_open":openJobs},now());
  }
- function endJob(outcome:string,item?:PendingJob,source?:string){
+ function endJob(outcome:string,item?:PendingJob,source?:JobSource){
   if(item){
   pendingJobs.delete(item.job);
+  if(item.ticket)item.box?.delete(item.ticket);
   if(outcome==="cancelled"&&launches.get(item.call)===item)retire(item.call,"cancelled");
   }
   recordMetrics({[source?"omp.bash.background_terminal":"omp.bash.background_unresolved"]:1},
   item?String(BigInt(item.at)*1000000n):now(),{"omp.job.outcome":outcome,...(source?{"omp.job.source":source}:{})},item?.traceId);
+ }
+ function settleJob(item:PendingJob,outcome:JobState,source:JobSource,j:Record<string,unknown>,at:number,handoff=false){
+  const settled=num(j.settledAtMs),duration=num(j.durationMs);
+  const hasTime=settled!==undefined&&Number.isSafeInteger(settled);
+  if(hasTime&&settled<item.at)return;
+  endJob(outcome,item,source);
+  const s=newSpan(item.lane,"bash.background.outcome","CHAIN",item);
+  const observed=Date.now();
+  const journal=at>=item.at&&at<=observed;
+  const exact=hasTime&&settled<=(journal?at:observed);
+  s.startTimeUnixNano=String(BigInt(item.at)*1000000n);
+  s.endTimeUnixNano=String(BigInt(exact?settled:journal?at:Math.max(item.at,observed))*1000000n);
+  const a:Attr={"gen_ai.tool.name":"bash","gen_ai.tool.call.id":item.call,"omp.job.outcome":outcome,
+  "omp.job.source":source,"omp.job.timing_source":exact?"settled":journal?"journal":"observed"};
+  if(handoff)a["omp.job.handoff"]=true;
+  if(duration!==undefined&&Number.isSafeInteger(duration))a["omp.job.duration_ms"]=duration;
+  if(outcome==="cancelled")s.status={code:0};
+  if(outcome==="failed"){
+  const code=j.exitCode;
+  a["omp.tool.failure_cause"]=j.timedOut===true?"timeout":nonzeroExit(code)?"nonzero_exit":"unknown";
+  if(nonzeroExit(code))a["omp.tool.exit_code"]=code;
+  }
+  finish(s,a,outcome==="failed");
  }
  function retire(call:string,reason:Retired){
   launches.delete(call);
@@ -1491,7 +1581,11 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
  function expireLaunches(){
   const now=Date.now();
   for(const [call,item] of launches)if(now-item.at>=3600000||now<item.at||!item.manager.deref())retire(call,"expired");
-  for(const item of pendingJobs.values())if(now-item.at>=3600000||now<item.at||!item.manager.deref())endJob(item.fenced?"ambiguous":"expired",item);
+  for(const item of pendingJobs.values()){
+  const result=item.ticket?.result;
+  if(now-item.at>=3600000||now<item.at||!item.manager.deref())endJob(item.fenced?"ambiguous":"expired",item);
+  else if(result&&!item.fenced)settleJob(item,result.state,result.source,result,result.at,true);
+  }
  }
  function rejectReuse(call:string){
   if(launches.has(call)||retired.has(call)||rankParents.has(call)||tools.has(call))retire(call,"ambiguous");
@@ -1511,15 +1605,22 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   }
   if(waitForRank&&launches.size>=128)retire(launches.keys().next().value!,"capacity");
   if(pendingJobs.size>=128)endJob("capacity",pendingJobs.values().next().value!);
-  const item={session:sid,manager:new WeakRef(ctx.sessionManager),job:hash,at:Date.now(),traceId:s.traceId,spanId:s.spanId,
-  call,fenced:generations.has(hash)};
+  const item:PendingJob={session:sid,manager:new WeakRef(ctx.sessionManager),job:hash,at:Date.now(),traceId:s.traceId,spanId:s.spanId,
+  call,fenced:generations.has(hash),lane:lane(hostId(fields.get(s)?.["omp.context.leaf_id"]))};
+  if(parentJobs&&parentJobs.size<128&&agentId&&!item.fenced){
+  const stamp=snapshot(ctx)?.running?.find(v=>v.id===job&&v.type==="bash"&&v.ownerId===agentId&&v.status==="running")?.startTime;
+  if(stamp&&Number.isSafeInteger(stamp)&&stamp>0&&stamp<=item.at){
+  item.box=parentJobs;
+  parentJobs.add(item.ticket={hash,stamp,at:item.at});
+  }
+  }
   generations.delete(hash);
   if(generations.size>=256)generations.delete(generations.keys().next().value!);
   generations.add(hash);
   if(waitForRank)launches.set(call,item);
   pendingJobs.set(hash,item);openJobs=-1;
  }
- function observeJobs(raw:Record<string,unknown>,delivery:boolean,baseline:boolean){
+ function observeJobs(raw:Record<string,unknown>,delivery:boolean,baseline:boolean,ctx:JobContext){
   const msg=delivery?raw:objectFields(raw.message);
   const asyncResult=delivery||msg.role==="custom"&&msg.customType==="async-result";
   if(!asyncResult&&msg.role!=="toolResult")return;
@@ -1528,22 +1629,36 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   const key="job:"+raw.id;
   if(journalSeen.has(key))return;
   journalSeen.add(key);
-  if(baseline||!pendingJobs.size)return;
+  if(baseline||!pendingJobs.size&&!handoffs.size)return;
   const at=isoTime(raw.timestamp);
-  function see(value:unknown,source:string){
-  const j=objectFields(value),id=hostId(j.jobId??j.id),item=id&&pendingJobs.get(digest(id));
-  if(!item||item.manager.deref()!==currentManager?.deref()||item.session!==sid||at<item.at||
-  j.type!==undefined&&j.type!=="bash"||j.id!==undefined&&j.jobId!==undefined&&j.id!==j.jobId)return;
-  const status=source==="bash"?j.state:j.status;
+  function see(value:unknown,source:JobSource){
+  const j=objectFields(value),id=hostId(j.jobId??j.id);
+  if(!id||j.type!==undefined&&j.type!=="bash"||j.id!==undefined&&j.jobId!==undefined&&j.id!==j.jobId)return;
+  const hash=digest(id),item=pendingJobs.get(hash),status=source==="bash"?j.state:j.status;
+  if(item&&(item.manager.deref()!==currentManager?.deref()||item.session!==sid||at<item.at))return;
   if(source==="bash"){
-  if(j.type!=="bash"||msg.toolCallId!==item.call)return;
+  if(!item||j.type!=="bash"||msg.toolCallId!==item.call)return;
   if(status==="running")item.fenced=false;
   }
-  if(!item.fenced&&(status==="completed"||status==="failed"||status==="cancelled"))endJob(status,item,source);
+  if(item?.fenced||status!=="completed"&&status!=="failed"&&status!=="cancelled")return;
+  const matches=Array.from(handoffs).filter(t=>t.hash===hash);
+  if(item){
+  if(!matches.length||source==="bash")settleJob(item,status,source,j,at);
+  return;
+  }
+  if(matches.length!==1||!agentId||j.type!=="bash"||!Number.isFinite(at))return;
+  const [ticket]=matches;
+  if(ticket.result)return;
+  const native=snapshot(ctx)?.recent?.find(v=>v.id===id&&v.type==="bash"&&v.ownerId===agentId&&v.status===status);
+  const end=native?.endTime;
+  if(native?.startTime!==ticket.stamp||end===undefined||!Number.isSafeInteger(end)||end<ticket.at||end>at||
+  at>Date.now()||j.durationMs!==end-ticket.stamp||j.settledAtMs!==undefined&&j.settledAtMs!==end)return;
+  ticket.result={state:status,source,at,settledAtMs:end,durationMs:end-ticket.stamp,
+  timedOut:j.timedOut===true,exitCode:nonzeroExit(j.exitCode)?j.exitCode:undefined};
   }
   if(name==="bash")see(d.async,"bash");
   if(asyncResult||name==="wait"||name==="cancel"){
-  if(Array.isArray(d.jobs))for(const job of d.jobs)see(job,asyncResult?"async":String(name));
+  if(Array.isArray(d.jobs))for(const job of d.jobs)see(job,asyncResult?"async":name==="wait"?"wait":"cancel");
   if(asyncResult)see(d,"async");
   }
   if(Array.isArray(proc.jobs))for(const job of proc.jobs)see(job,"proc");
@@ -1586,7 +1701,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
  function publishShape(q:Shape,why:string,owner="unknown",parent?:RunRef,conversation?:string){
   const link={"gen_ai.tool.name":q.name,"omp.spotlight.use":"shape","omp.spotlight.owner":owner,
   "omp.spotlight.scoring":q.scoring,"omp.spotlight.link_reason":why};
-  recordMetrics({"omp.spotlight.rank.events":1},q.started,
+  recordMetrics({"omp.spotlight.rank.events":1,"omp.spotlight.rank.attributed_calls":num(q.attrs["omp.spotlight.rank.calls"])},q.started,
   {...link,"omp.spotlight.link":parent?"linked":q.call?"unmatched":"no_call_id"},parent?.traceId??q.trace);
   if(!q.call||!parent)return;
   const kind=q.rerank?"RERANKER":"CHAIN";
@@ -1633,6 +1748,13 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
  let stats=runStats();
  type WindowResult={parent:Follow["parent"];rank:RankEvidence;dims:Attr;at:string;series:Record<string,number|undefined>};
  const settling:WindowResult[]=[];
+ function sampleFollow(idle=false){
+  const oldest=follow.values().next().value;
+  if(!oldest&&!idle)return;
+  recordMetrics({"omp.spotlight.followup.pending":follow.size,
+  "omp.spotlight.followup.oldest_ms":oldest?Math.max(0,Date.now()-oldest.opened):undefined},now(),
+  {"omp.agent.role":agentKind==="sub"?"sub":"main"},run?.traceId);
+ }
  function publishWindow(row:WindowResult,evidence:string){
   const s=start("spotlight.followup","CHAIN",row.parent);
   s.startTimeUnixNano=s.endTimeUnixNano=row.at;
@@ -1647,13 +1769,15 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
  }
  function finishFollow(item:Follow,end:FollowEnd,text?:string,next?:ReadObservation){
   fingerprints-=item.hidden?.size??0;
-  const reread=end==="reread",dims:Attr={...item.dims,"omp.spotlight.followup.end":end};
+  const reread=end==="reread",age=Math.max(0,Date.now()-item.opened);
+  const dims:Attr={...item.dims,"omp.spotlight.followup.end":end,
+  "omp.spotlight.followup.state":reread||end==="run_end"?"closed":end==="interrupted"?"interrupted":"censored"};
   if(!reread&&end!=="run_end"){
   const s=start("spotlight.followup","CHAIN",item.parent);
   dims["omp.spotlight.scoring"]=item.rank.status??"unknown";
   const series={"omp.spotlight.followup.censored":1};
   recordMetrics(series,item.parent.startTimeUnixNano,dims,s.traceId);
-  finish(s,{...dims,...series,"omp.incomplete":true});
+  finish(s,{...dims,...series,"omp.spotlight.followup.age_ms":age,"omp.incomplete":true});
   return;
   }
   const {batch,bounds}=item.read;
@@ -1670,7 +1794,11 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   }
   recovered=matches.size;
   }
-  const series={"omp.spotlight.followup.windows":1,"omp.spotlight.followup.reread":Number(reread),
+  const extra=kind==="no_reread"?0:kind==="overlap"||kind==="raw_recovery"?next?.delivered:undefined;
+  const total=extra!==undefined&&item.read.delivered!==undefined?item.read.delivered+extra:undefined;
+  const series={"omp.spotlight.followup.windows":1,"omp.spotlight.followup.age_ms":age,
+  "omp.spotlight.followup.baseline_tokens":total!==undefined?item.read.plain:undefined,
+  "omp.spotlight.followup.read_tokens":total,"omp.spotlight.followup.reread":Number(reread),
   "omp.spotlight.followup.decision_reread":kind==="overlap"||kind==="raw_recovery"?1:kind==="no_reread"?0:undefined,
   "omp.spotlight.followup.next_tokens":next?.delivered,
   "omp.spotlight.followup.comparable":recovered===undefined?undefined:1,
@@ -1687,19 +1815,21 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
  function openFollow(parent:Span,dims:Attr,rank:RankEvidence,read:ReadObservation,path:string|undefined,hidden:Set<string>|undefined,reason?:FollowEnd){
   const {spanId,traceId,startTimeUnixNano}=parent;
   const {calls:tools,tokens,responses,missing,usd,unpriced}=stats;
-  const item:Follow={read,parent:{spanId,traceId,startTimeUnixNano},dims,rank,tools,tokens,responses,missing,usd,unpriced};
+  const item:Follow={opened:Date.now(),read,parent:{spanId,traceId,startTimeUnixNano},dims,rank,tools,tokens,responses,missing,usd,unpriced};
   if(reason||!path){finishFollow(item,reason??"missing_path");return;}
   if(follow.size>=128){
   const first=follow.keys().next().value!;
   finishFollow(follow.get(first)!,"capacity");follow.delete(first);
   }
   if(hidden&&fingerprints+hidden.size<=16384){item.hidden=hidden;fingerprints+=hidden.size;}
+  fields.get(parent)!["omp.spotlight.followup.state"]="pending";
   follow.set(path,item);
+  if(follow.size===1)sampleFollow();
  }
  function compareResult(ctx:ExtensionContext,parent:Span,sp:Record<string,unknown>,visible:string,
-  shaped:NonNullable<ReturnType<typeof spotlightResult>>,name:string,details:Record<string,unknown>,path?:string,rawTarget?:RawTarget,failed=false){
+  shaped:NonNullable<ReturnType<typeof spotlightResult>>,name:string,details:Record<string,unknown>,path?:string,rawTarget?:RawTarget,failed=false,proof?:ReadProof){
   const dims={"gen_ai.tool.name":name,...shaped.dims};
-  let hidden:Set<string>|undefined;
+  let hidden:Set<string>|undefined,notice:string|undefined;
   if(cfg.config?.spotlightContent===true){
   const original=objectFields(sp.original),held=shaped.outcome==="held_out"||shaped.outcome==="gated";
   const before=spotlightSpill(ctx,sid,original.url,spillSession);
@@ -1721,7 +1851,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   const delegation=agentKind!=="sub"?"direct":
   !spillSession?.parent||"reason" in comparisonOwner(ctx,sid,spillSession)?"unverified":taskRoute;
   Object.assign(a,shaped.span,dims,{"omp.spotlight.source":source,"omp.spotlight.delegation":delegation});
-  const notice=deliveryNotice(ctx.cwd,name,details,sp,visible,before.text,failed)??columnNotice(name,details,sp,visible,before.text);
+  notice=deliveryNotice(ctx.cwd,name,details,sp,visible,before.text,failed)??columnNotice(name,details,sp,visible,before.text);
   if(notice)a["omp.spotlight.delivery_notice"]=notice;
   if(name==="read"&&sp.tool===name&&conflictWindow(details,sp,before.text,visible))a["omp.spotlight.source_notice"]="conflict";
   if(!raw&&(held||shaped.outcome==="applied"))a["omp.spotlight.original_missing_reason"]=before.reason??"empty_artifact";
@@ -1742,12 +1872,13 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   const first=num(original.start),lines=num(original.lines);
   if(first!==undefined)a["omp.spotlight.start"]=first;
   if(lines!==undefined)a["omp.spotlight.lines"]=lines;
-  const quality=finish(pair)??captureQuality(a,true);
+  const diagnostic=name==="read"&&sp.tool===name&&!failed?shortRead(sp,details,visible,proof):undefined;
+  const quality=finish(pair,{},false,diagnostic)??captureQuality(a,true);
   recordMetrics({"omp.spotlight.comparisons":1},parent.startTimeUnixNano,{...dims,...quality,
   "omp.agent.role":agentKind==="sub"?"sub":"main","omp.spotlight.source":source,
   "omp.spotlight.delegation":delegation},parent.traceId);
   }
-  return hidden;
+  return {hidden,notice};
  }
  function summarizeRun(s:Span,status:CaptureStatus,incomplete:boolean){
   if(status==="unknown"&&!stats.responses)return;
@@ -1789,7 +1920,8 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   }
   id=hostId(entry.parentId);
   }
-  }catch{ /* A stale manager cannot establish a link. */ }
+  }catch{
+  }
  }
  function settleReply(){
   const p=pendingReply;if(!p)return;
@@ -1818,14 +1950,18 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   if(agentKind==="sub"&&cfg.config?.spotlightContent&&ctx.cwd)try{
   const local=validationDirectory(canon(ctx.cwd),cfg)?cfg.config.validationProject:cfg.config.project;
   taskRoute=project===local?"matched":"inherited";
-  }catch{ /* A missing worktree gives no routing evidence. */ }
+  }catch{
+  }
   try{
   parentRef=ctx.sessionManager?.getHeader?.()?.parentSession;
   sessionFile=ctx.sessionManager?.getSessionFile?.();
   }catch{parentRef=sessionFile=undefined;}
  }
+ function lane(entryId:string|undefined){
+  return {sid,root,entryId,agentId,agentName,agentKind,parentAgentId,agentDepth};
+ }
  function start(name:string,kind:string,parent?:Pick<Span,"traceId"|"spanId">,client=false,event?:object){
-  return newSpan({sid,root,entryId,agentId,agentName,agentKind,parentAgentId,agentDepth},name,kind,parent,client,event);
+  return newSpan(lane(entryId),name,kind,parent,client,event);
  }
  function unlinkParent(){
   if(spillSession)spillSession.activeRun=undefined;
@@ -2127,7 +2263,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   try{advisorEntry(bytes.toString("utf8",start,end),id,cursor);}catch{cursor.batch=undefined;warnings++;}
   start=end+1;
   }
-  cursor.offset+=start; // Keep an unfinished line for the next checkpoint.
+  cursor.offset+=start;
   if(!start&&bytes.length===4*1024*1024){cursor.batch=undefined;cursor.offset=st.size;warnings++;}
   }finally{closeSync(fd);}
   }catch{warnings++;}
@@ -2147,9 +2283,9 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   }
   if(!journalReady||!launches.size&&!pendingJobs.size&&(!run||!ctx&&!rankBatch&&!rankParents.size&&!tools.size&&!advisors.size))return;
   const sessionManager=ctx?.sessionManager??currentManager?.deref();
-  if(sessionManager)journal({sessionManager},false,true);
+  if(sessionManager)journal(ctx??{sessionManager},false,true);
  }
- function journal(ctx:Pick<ExtensionContext,"sessionManager">,baseline=false,ranksOnly=false){
+ function journal(ctx:JobContext,baseline=false,ranksOnly=false){
   const manager=ctx.sessionManager;
   if(!manager?.getEntries||!active())return;
   try{
@@ -2175,7 +2311,8 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   const item=entries[cursor.offset],raw=objectFields(item);
   const asyncResult=raw.type==="custom_message"&&raw.customType==="async-result";
   const kind=raw.type==="custom"||asyncResult?raw.customType:raw.type;
-  if(asyncResult||raw.type==="message")observeJobs(raw,asyncResult,baseline||!journalReady);
+  if((asyncResult||raw.type==="message")&&(!ranksOnly||!handoffs.size||ctx.getAsyncJobSnapshot))
+  observeJobs(raw,asyncResult,baseline||!journalReady,ctx);
   if(ranksOnly&&kind!=="spotlight:shape"&&kind!=="spotlight:find")continue;
   if(kind==="spotlight:session"){if(!baseline)spotlightSession=objectFields(raw.data);continue;}
   if(typeof kind!=="string"||!Object.hasOwn(journalKinds,kind)||journalSeen.has(item.id))continue;
@@ -2197,7 +2334,8 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   const interrupted=incomplete||status==="error"||status==="aborted";
   for(const item of follow.values())finishFollow(item,interrupted?"interrupted":"run_end");
   for(const rank of cuts.keys())attribute(rank);
-  follow.clear();fingerprints=0;seenTools.clear();rankParents.clear();rankBatch=0;
+  if(follow.size){follow.clear();sampleFollow(true);}
+  fingerprints=0;seenTools.clear();rankParents.clear();rankBatch=0;
   for(const {span,ranked} of advisors.values())if(ranked)finish(span,{"omp.incomplete":true},true);
   advisors.clear();
   for(const {span} of tools.values())finish(span,{"omp.incomplete":true},true);
@@ -2222,6 +2360,8 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   for(const item of pendingJobs.values())endJob(item.fenced?"ambiguous":"open",item);
   sampleJobs();
   }
+  for(const item of pendingJobs.values())if(item.ticket)item.box?.delete(item.ticket);
+  handoffs=new Set();parentJobs=undefined;
   pendingJobs.clear();generations.clear();openJobs=0;
   advisorOffsets.clear();armedAt=0;advisorPending=false;lastRun=undefined;
   lateCalls.clear();lateShapes.clear();lateSeen.clear();
@@ -2264,14 +2404,15 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   prompt=text;system=readText(e.systemPrompt);
  });
  listen("agent_start",(e,ctx)=>{
-  if(run)return; // Automatic continuations can emit another start.
+  if(run)return;
   if(cfg.config?.spotlightContent===true)spillSession??=linkSpills(ctx,sid,spillScope,project);
   const parent=parentAgentId&&parentAgentId===primary.agentId?primary.run:
   parentAgentId&&parentRef?activeParents.get(JSON.stringify([instance,project,parentRef,parentAgentId])):undefined;
   const upstream=parent??spillSession?.parent?.activeRun;
   root=upstream?.session??(spillSession&&liveBranch(spillSession)?spillSession.owner:sid);
   run=start("agent.run","AGENT",upstream,false,e);
-  runRef={traceId:run.traceId,spanId:run.spanId,session:root};
+  parentJobs=agentKind==="sub"&&parentAgentId&&root!==sid?upstream?.handoffs:undefined;
+  runRef={traceId:run.traceId,spanId:run.spanId,session:root,handoffs};
   if(spillSession)spillSession.activeRun=runRef;
   stats=runStats();systemChanged=undefined;
   if(system){
@@ -2510,6 +2651,13 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   const batch=stats.turns||stats.responses?stats.turns+"/"+stats.responses:undefined;
   tools.set(e.toolCallId,{span:s,name,path,rawTarget,rank:{},read:{ordinal:stats.calls,batch}});
  });
+ listen("tool_result",e=>{
+  if(e.toolName!=="read"||e.isError||!cfg.config?.spotlightContent)return;
+  const entry=tools.get(e.toolCallId);
+  if(entry?.name!=="read"||!objectFields(e.details).spotlight)return;
+  const part=Array.isArray(e.content)&&e.content.length===1?e.content[0]:undefined;
+  entry.proof=part?.type==="text"&&typeof part.text==="string"?readProof(part.text):undefined;
+ });
  listen("tool_execution_end",(e,ctx)=>{
   const entry=tools.get(e.toolCallId);if(!entry)return;
   tools.delete(e.toolCallId);toolParents.delete(e.toolCallId);
@@ -2536,12 +2684,20 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   const path=name==="read"&&valid&&!multiple
   ?typeof resolved==="string"&&resolved.length>0&&resolved.length<=4096?readIdentity(ctx.cwd,resolved):entry.path
   :undefined;
+  const comparison=shaped&&compareResult(ctx,s,sp,visible,shaped,name,valid||bash?details:{},
+  valid?entry.path:undefined,entry.rawTarget,failed,entry.proof);
   if(path){
   entry.read.bounds=readBounds(details,sp);
   entry.read.raw=details.raw===true;
+  const declared=num(sp.holdout===true||sp.gated===true?sp.plainChars:sp.outChars);
+  if(declared===undefined||declared===visible.length||comparison?.notice)
   entry.read.delivered=shaped?.metrics["omp.spotlight.delivered_tokens"];
+  entry.read.plain=shaped?.metrics["omp.spotlight.plain_tokens"];
   const previous=follow.get(path);
-  if(previous){follow.delete(path);finishFollow(previous,"reread",visible,entry.read);}
+  if(previous){
+  follow.delete(path);finishFollow(previous,"reread",visible,entry.read);
+  if(!follow.size)sampleFollow(true);
+  }
   }
   if(shaped){
   const call=toolId(e.toolCallId);
@@ -2550,7 +2706,6 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   const eligible=shaped.outcome==="applied"||shaped.outcome==="held_out";
   const dims={"gen_ai.tool.name":name,...shaped.dims};
   recordMetrics(shaped.metrics,s.startTimeUnixNano,dims,s.traceId);
-  const hidden=compareResult(ctx,s,sp,visible,shaped,name,valid||bash?details:{},valid?entry.path:undefined,entry.rawTarget,failed);
   if(eligible){
   const plain=shaped.metrics["omp.spotlight.plain_tokens"];
   if(cuts.size>=128)attribute(cuts.keys().next().value!);
@@ -2561,9 +2716,10 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   if(eligible&&name==="read"){
   const plain=shaped.metrics["omp.spotlight.plain_tokens"];
   const size=plain<=1024?"small":plain<=4096?"medium":plain<=16384?"large":"very_large";
-  const cohort={...dims,"omp.agent.role":agentKind==="sub"?"sub":"main","omp.spotlight.page_size":size};
+  const cohort={...dims,"omp.agent.role":agentKind==="sub"?"sub":"main","omp.spotlight.page_size":size,
+  "omp.tool.outcome":valid?"success":"error"};
   recordMetrics({"omp.spotlight.followup.eligible":1},s.startTimeUnixNano,cohort,s.traceId);
-  openFollow(s,cohort,entry.rank,entry.read,path,hidden,!valid?"tool_error":multiple?"multiple_targets":undefined);
+  openFollow(s,cohort,entry.rank,entry.read,path,comparison?.hidden,!valid?"tool_error":multiple?"multiple_targets":undefined);
   }
   }
   addText(s,"output.value",visible);
@@ -2722,7 +2878,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   let outcome=terminal;
   for(let i=messages.length-1;i>=0;i--){
   const last=messages[i];
-  if(last?.role==="user")break; // The host payload can include earlier user/assistant turns.
+  if(last?.role==="user")break;
   if(last?.role!=="assistant")continue;
   if((last.stopReason==="error"||last.stopReason==="aborted")&&last.retryRecovery?.status==="recovered")continue;
   if(stopLabel(last.stopReason))outcome=last.stopReason;
@@ -2745,7 +2901,12 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   }
   close(outcome==="error"||outcome==="aborted"?outcome:outcome==="toolUse"?"aborted":outcome?"ok":"unknown");void flush();
  });
- return {handlers,advisor,identify,journal,pollIdle,pollRanks,close,discard:discardStream,recent,
+ function owns(ctx:ExtensionContext){
+  try{return agentKind===ctx.agent?.kind&&agentId===hostId(ctx.agent?.id)&&
+  parentAgentId===hostId(ctx.agent?.parentId)&&(!sid||sid===ctx.sessionManager.getSessionId());}
+  catch{return false;}
+ }
+ return {handlers,advisor,identify,journal,pollIdle,pollRanks,close,discard:discardStream,recent,owns,sampleFollow,
   parallel:(count:number)=>{stats.peak=Math.max(stats.peak,count);},
   get agentId(){return agentId;},get agentKind(){return agentKind;},get run(){return runRef;},
   get sid(){return sid;},get usage(){return usage;},get runCount(){return runCount;},get lastRequest(){return lastRequest;}};
@@ -2797,10 +2958,10 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
  pi.on("session_start",change);pi.on("session_switch",change);pi.on("session_branch",change);
  pi.on("session_clear",(_event,ctx)=>{
   const child=childId(ctx),stream=child?children.get(child):primary;
-  if(active()&&stream){stream.close("aborted",true);stream.discard();stream.identify(ctx);stream.journal(ctx,true);}
+  if(active()&&stream&&(!child||stream.owns(ctx))){stream.close("aborted",true);stream.discard();stream.identify(ctx);stream.journal(ctx,true);}
  });
  const observe=pi.on.bind(pi) as unknown as (name:string,observer:Observation)=>void;
- for(const name of [...Object.keys(primary.handlers),"tool_result"]){
+ for(const name of Object.keys(primary.handlers)){
   observe(name,(e,ctx)=>{
   if(!enabled||!active())return;
   const child=childId(ctx);
@@ -2809,10 +2970,10 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   try{owner?.advisor(e,ctx);}catch{warnings++;alert("advisor event warning");}
   return;
   }
-  if(name==="tool_result")return;
+  if(name==="tool_result"&&e.type==="tool_result"&&e.toolName!=="read")return;
   if(!child&&!allowed(ctx,cfg)){stop("context changed");return;}
   const stream=child?children.get(child)??(["agent_start","before_agent_start"].includes(name)?openChild(child,ctx):undefined):primary;
-  if(!stream||stream.agentKind!==ctx.agent?.kind||stream.agentId!==hostId(ctx.agent?.id))return;
+  if(!stream||!stream.owns(ctx))return;
   try{
   stream.handlers[name](e,ctx);
   if(child&&name==="agent_start"&&primary.run)primary.parallel(Array.from(children.values()).filter(v=>v.run?.traceId===primary.run?.traceId).length);
@@ -2829,7 +2990,8 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   const child=ctx&&childId(ctx);
   if(child){
   const stream=children.get(child);
-  if(stream&&active()){stream.journal(ctx);stream.close("aborted",true);}
+  if(!stream?.owns(ctx))return;
+  if(active()){stream.journal(ctx);stream.close("aborted",true);}
   stream?.discard();children.delete(child);return;
   }
   clearInterval(timer);
