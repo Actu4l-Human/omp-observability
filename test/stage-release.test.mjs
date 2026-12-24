@@ -13,6 +13,72 @@ const bump = { version: "3.10.0", sha256: hash(current) };
 const update = bytes => ({ ...bump, replaces: hash(current), sha256: hash(bytes),
   sourceBr: brotliCompressSync(bytes).toString("base64") });
 
+// Construct the wire records independently of the publisher. Offsets address
+// bytes in the verified previous file, never files or commands on this host.
+function edit(start, end, insert = Buffer.alloc(0)) {
+  const data = Buffer.from(insert), header = Buffer.alloc(12);
+  header.writeUInt32BE(start);
+  header.writeUInt32BE(end, 4);
+  header.writeUInt32BE(data.length, 8);
+  return Buffer.concat([header, data]);
+}
+const delta = (next, ...changes) => ({ ...bump, replaces: hash(current), sha256: hash(next),
+  deltaBr: brotliCompressSync(Buffer.concat([Buffer.from("OMP1"), ...changes])).toString("base64") });
+
+test("bounded ordered edits restore approved bytes and preserve old-version and replay gates", () => {
+  const line = current.indexOf(10) + 1;
+  const note = "// café π\n";
+  const added = Buffer.from("// end\n");
+  const next = Buffer.concat([current.subarray(0, line), Buffer.from(note), current.subarray(line), added]);
+  const payload = delta(next, edit(line, line, note), edit(current.length, current.length, added));
+  const plan = planRelease(payload, pkg, current);
+  assert.deepEqual(plan.source, next);
+  assert.deepEqual(plan.manifest, { ...pkg, version: bump.version });
+  assert.equal(planRelease(payload, plan.manifest, next), undefined);
+  assert.equal(planRelease({ ...payload, version: "2.9.0" }, pkg, current), undefined);
+  const cut = current.indexOf(10, line) + 1;
+  const replaced = Buffer.concat([current.subarray(0,line), Buffer.from(note), current.subarray(cut)]);
+  const deleted = Buffer.concat([current.subarray(0,line), current.subarray(cut)]);
+  assert.deepEqual(planRelease(delta(replaced, edit(line,cut,note)), pkg, current).source, replaced);
+  assert.deepEqual(planRelease(delta(deleted, edit(line,cut)), pkg, current).source, deleted);
+  for (const extra of [
+    {sourceBr:payload.deltaBr}, {source:payload.deltaBr}, {sha256:hash(current)}, {replaces:hash(next)},
+    {version:pkg.version}, {deltaBr:null}, {deltaBr:"A".repeat(63004)}, {deltaBr:payload.deltaBr.slice(0,-4)},
+    {deltaBr:Buffer.concat([Buffer.from(payload.deltaBr,"base64"),Buffer.from("x")]).toString("base64")},
+    {deltaBr:payload.deltaBr+"\n"}, {path:"other.ts"}
+  ]) assert.throws(() => planRelease({...payload,...extra}, pkg, current));
+  assert.throws(() => planRelease(payload, pkg, Buffer.from("changed")));
+});
+
+test("reject malformed records, amplification, unsafe insertions and a corrupt intermediate buffer", () => {
+  const at = current.indexOf(10) + 1, end = current.length;
+  const extra = Buffer.from("// added\n");
+  const next = Buffer.concat([current,extra]);
+  for (const record of [
+    Buffer.alloc(0), Buffer.from([0]), edit(at+1,at), edit(end+1,end+1,extra),
+    edit(end,end+1,extra), edit(end,end,extra).subarray(0,13),
+    Buffer.concat([edit(at,at), edit(end,end,extra)]),
+    Buffer.concat([edit(end,end,extra),edit(at,at,"x")]),
+    Buffer.concat([edit(at,at+4,"x"),edit(at+1,at+3,"y")]),
+    Buffer.concat([edit(end,end,extra),Buffer.alloc(1)]),
+    Buffer.concat([edit(end,end,"// "),edit(end,end,"added\n")]),
+    edit(end,end,Buffer.alloc(256*1024))
+  ]) assert.throws(() => planRelease(delta(next,record),pkg,current));
+  const repeats = Array.from({length:4097}, (_,i) => edit(i*2,i*2+1,current.subarray(i*2,i*2+1)));
+  assert.throws(() => planRelease(delta(current,...repeats),pkg,current));
+  const wrong = brotliCompressSync(Buffer.concat([Buffer.from("OMP2"),edit(end,end,extra)])).toString("base64");
+  assert.throws(() => planRelease({...delta(next),deltaBr:wrong},pkg,current));
+  for (const value of ["INSTALL_CONFIG","https://example.invalid","192.0.2.1","node:dns",
+    Buffer.from([0xff]),Buffer.from([0]),Buffer.alloc(256*1024-current.length+1,32)]) {
+    const bytes = Buffer.from(value);
+    assert.throws(() => planRelease(delta(Buffer.concat([current,bytes]),edit(end,end,bytes)),pkg,current));
+  }
+  const split = current.indexOf("connection.json");
+  assert.ok(split>0);
+  const changed = Buffer.concat([current.subarray(0,split),current.subarray(split+1)]);
+  assert.throws(() => planRelease(delta(changed,edit(split,split+1)),pkg,current));
+});
+
 test("only the configured App on the default branch may deliver", () => {
   const sender = { type: "Bot", login: "actu4l-automation[bot]", id: 1234 };
   const event = { action: "standalone-release", sender };
@@ -32,7 +98,7 @@ test("only version and approved source can change", () => {
   assert.deepEqual(planned.manifest, { ...pkg, version: "3.10.0" });
   assert.equal(planned.source, current);
   const next = Buffer.concat([current, Buffer.from("// example change\n")]);
-  const change = update(next);
+  const change = delta(next, edit(current.length, current.length, "// example change\n"));
   assert.deepEqual(planRelease(change, pkg, current).source, next);
   assert.equal(planRelease(change, planned.manifest, next), undefined);
   assert.equal(planRelease({ ...bump, version: "3.8.9" }, pkg, current), undefined);
