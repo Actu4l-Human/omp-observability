@@ -354,19 +354,19 @@ function readBounds(details:Record<string,unknown>,sp:Record<string,unknown>):Bo
   if(original.start!==undefined&&lines!==undefined&&!agree(original.start,Number(original.start)+lines-1))return;
   return result;
 }
-type RawTarget={file:string;first:number;last?:number};
+type RawTarget={file:string;selector:string;first:number;last?:number};
 function rawReadTarget(path:string):RawTarget|undefined{
   const m=/^([^;,\r\n]+?)(?::raw(?::([L\d.+-]+))?|:([L\d.+-]+):raw)$/i.exec(path.trim());
   if(!m||m[1].replace(/^[a-z]:[\\/]/i,"").includes(":"))return;
-  const file=m[1],range=m[2]??m[3];
-  if(!range)return {file,first:1};
+  const file=m[1],selector=path.trim().slice(file.length+1),range=m[2]??m[3];
+  if(!range)return {file,selector,first:1};
   const bounds=/^L?(\d+)(\.\.|[-+])(?:L?(\d+))?$/i.exec(range);
   if(!bounds)return;
   const first=Number(bounds[1]),count=bounds[2]==="+";
   if(!Number.isSafeInteger(first)||!first||count&&!bounds[3])return;
   const last=bounds[3]===undefined?undefined:Number(bounds[3])+(count?first-1:0);
   if(last!==undefined&&(!Number.isSafeInteger(last)||last<=first))return;
-  return {file,first,last};
+  return {file,selector,first,last};
 }
 function rawReadWindow(details:Record<string,unknown>,sp:Record<string,unknown>,visible:string,target:RawTarget,cwd:string,host?:string):{text:string;candidate?:string}|undefined{
   if(!rawCut(sp)||sp.original!=null||sp.cappedTokens!==undefined||sp.gated===true||
@@ -403,7 +403,10 @@ function rawReadWindow(details:Record<string,unknown>,sp:Record<string,unknown>,
   if(!held)return visible===candidate?{text}:undefined;
   const source=objectFields(objectFields(details.meta).source);
   const input=num(sp.inTokens),plain=num(sp.plainTokens),out=num(sp.outTokens);
-  if((host==="19.8.10"||host==="19.8.11"||host==="19.8.12")&&sp.original===undefined&&sp.request===undefined&&
+  const actual=objectFields(details.readTarget);
+  const qualified=host==="19.8.10"||host==="19.8.11"||host==="19.8.12"||
+    (host==="19.8.13"||host==="19.8.14")&&actual.path===target.file&&actual.sel===target.selector;
+  if(qualified&&sp.original===undefined&&sp.request===undefined&&
      source.type==="path"&&typeof source.value==="string"&&isAbsolute(source.value)&&
      resolve(source.value)===resolve(cwd,target.file)&&sp.cappedChars===undefined&&candidate.length===sp.outChars&&candidate.length<text.length&&
      input&&plain&&out&&[input,plain,out].every(Number.isSafeInteger)&&input-out>=100&&
@@ -1494,11 +1497,13 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   const advisorIdentity=()=>({sid,root,agentId:"advisor",agentName:"advisor",agentKind:"sub",parentAgentId:agentId,agentDepth:0});
   function advisor(e:ExtensionEvent,ctx:ExtensionContext){
     const a=ctx.agent;
-    if(!run||!sid||!agentId||a?.kind!=="sub"||a.id!=="advisor"||a.name!=="advisor"||a.depth!==0||
+    if(!sid||!agentId||a?.kind!=="sub"||a.id!=="advisor"||a.name!=="advisor"||a.depth!==0||
        a.parentId!==agentId||ctx.sessionManager!==currentManager?.deref()||ctx.sessionManager.getSessionId()!==sid||
        !allowed(ctx,cfg)||(e.type!=="tool_call"&&e.type!=="tool_result"))return;
     const call=toolId(e.toolCallId),name=label(e.toolName);
     if(!call||!name)return;
+    if(!run){if(armedAt&&lastRun&&e.type==="tool_result")advisorPending=true;return;}
+    if(armedAt&&lastRun)advisorPending=true;
     const item=advisors.get(call);
     if(e.type==="tool_call"){
       rejectReuse(call);
@@ -1518,6 +1523,53 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   function completeAdvisor(call:string,item:AdvisorCall){
     advisors.delete(call);
     finish(item.span,{},item.failed);
+  }
+  type Shape={call?:string;name:string;at:number;started:string;ms?:number;trace?:string;
+    scoring:NonNullable<RankEvidence["status"]>;attrs:Attr;rerank:boolean;failed:boolean};
+  function publishShape(q:Shape,why:string,owner="unknown",parent?:RunRef,conversation?:string){
+    const link={"gen_ai.tool.name":q.name,"omp.spotlight.use":"shape","omp.spotlight.owner":owner,
+      "omp.spotlight.scoring":q.scoring,"omp.spotlight.link_reason":why};
+    recordMetrics({"omp.spotlight.rank.events":1},q.started,
+      {...link,"omp.spotlight.link":parent?"linked":q.call?"unmatched":"no_call_id"},parent?.traceId??q.trace);
+    if(!q.call||!parent)return;
+    const kind=q.rerank?"RERANKER":"CHAIN";
+    const s=owner==="advisor"?newSpan({...advisorIdentity(),sid:conversation??sid},"spotlight.rank",kind,parent):
+      start("spotlight.rank",kind,parent);
+    if(Number.isFinite(q.at)&&(conversation||q.ms!==undefined&&q.ms<86400000)){
+      s.endTimeUnixNano=q.started;
+      s.startTimeUnixNano=String(BigInt(q.started)-BigInt(Math.round((q.ms??0)*1e6)));
+    }
+    finish(s,{...link,...q.attrs,"gen_ai.tool.call.id":q.call},q.failed);
+  }
+  type LateCall={conversation:string;entry:string;from:number;name:string;parent:RunRef;conflict?:boolean;
+    result?:{id:string;parentId:string;end:number;failed:boolean}};
+  type LateShape=Shape&{after:number;deadline:number;manager:WeakRef<ExtensionContext["sessionManager"]>};
+  const lateCalls=new Map<string,LateCall>(),lateShapes=new Map<string,LateShape>(),lateSeen=new Map<string,number>();
+  function settleAdvisors(final=false){
+    const now=Date.now();
+    for(const [call,q] of lateShapes){
+      const item=lateCalls.get(call),result=item?.result;
+      if(item?.conflict||tools.has(call)||advisors.has(call)||rankParents.has(call)||launches.has(call)||retired.has(call))
+        publishShape(q,"ambiguous");
+      else if(item&&item.name!==q.name)publishShape(q,"tool_mismatch");
+      else if(!q.manager.deref()||q.manager.deref()!==currentManager?.deref()||item&&item.parent.session!==root)
+        publishShape(q,"session_mismatch");
+      else if(item&&result&&(q.at<item.from||q.at>result.end||q.ms!==undefined&&q.ms>q.at-item.from+1))
+        publishShape(q,"time_mismatch");
+      else if(item&&result){
+        const tool=newSpan({...advisorIdentity(),sid:item.conversation},"tool.execute","TOOL",item.parent);
+        tool.startTimeUnixNano=String(BigInt(item.from)*1000000n);
+        tool.endTimeUnixNano=String(BigInt(result.end)*1000000n);
+        finish(tool,{"gen_ai.tool.call.id":call,"gen_ai.tool.name":item.name,"tool.name":item.name,
+          "gen_ai.operation.name":"execute_tool","omp.tool.observation":"advisor","omp.entry.id":result.id,
+          "omp.entry.parent_id":result.parentId,"omp.tool.timing_source":"advisor_transcript"},result.failed);
+        q.ms=Math.min(q.ms??0,q.at-item.from);
+        publishShape(q,"advisor_post_run","advisor",tool,item.conversation);
+      }else if(final||now>=q.deadline)publishShape(q,"post_run_unverified");
+      else continue;
+      lateShapes.delete(call);lateCalls.delete(call);
+    }
+    for(const [call,item] of lateCalls)if(now-item.from>300000)lateCalls.delete(call);
   }
   const runStats=()=>({calls:0,failed:0,repeats:0,responses:0,tokens:0,usd:0,unpriced:0,missing:0,
     turns:0,retries:0,peak:0,spawned:0,finalText:false,provider:"",model:"",fallbacks:0});
@@ -1765,7 +1817,12 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
       const reported=Number.isSafeInteger(r.failures)?num(r.failures):undefined,failures=reported??0;
       const dims={"gen_ai.tool.name":label(d.tool)??"unknown","omp.spotlight.use":"shape"};
       const call=toolId(d.toolCallId),open=call?tools.get(call):undefined;
-      const closed=call?rankParents.get(call):undefined,ad=call?advisors.get(call):undefined;
+      const closed=call?rankParents.get(call):undefined,late=call?lateCalls.get(call):undefined;
+      let ad=call?advisors.get(call):undefined;
+      if(call&&ad&&run&&late&&!ad.ranked&&late.from>=Math.round(Number(run.startTimeUnixNano)/1e6)){
+        if(ad.conflict||ad.name!==late.name)late.conflict=true;
+        advisors.delete(call);ad=undefined;
+      }
       const job=call?launches.get(call):undefined,reason=call?retired.get(call):undefined;
       if(reason==="resolved"&&d.tool==="bash")return;
       const wrongOwner=job&&(job.session!==sid||job.manager.deref()!==currentManager?.deref());
@@ -1779,8 +1836,28 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
         parent?(job?"background":ad?"advisor":"foreground"):job||open||closed||ad?"tool_mismatch":"missing_parent");
       const owner=!parent?"unknown":ad?"advisor":agentKind==="sub"?"sub":"main";
       const scoring=failures?"failed":calls===0?"zero_calls":calls&&reported===0?"scored":"unknown";
-      const link={...dims,"omp.spotlight.owner":owner,"omp.spotlight.scoring":scoring,"omp.spotlight.link_reason":why};
-      emit({"omp.spotlight.rank.events":1},{...link,"omp.spotlight.link":parent?"linked":call?"unmatched":"no_call_id"});
+      const attrs:Attr=attributesForIds({"omp.entry.id":hostId(raw.id)});
+      if(reported!==undefined)attrs["omp.spotlight.rank.failures"]=reported;
+      if(calls!==undefined)attrs["omp.spotlight.rank.calls"]=calls;
+      for(const [k,value] of Object.entries({"rank.duration_ms":r.ms,"rank.cost_usd":r.costUsd,
+        "rank.tokens":r.tokens,"shape.duration_ms":d.ms})){
+        const n=num(value);
+        if(n!==undefined)attrs["omp.spotlight."+k]=n;
+      }
+      const q:Shape={call,name:dims["gen_ai.tool.name"],at,started,ms:num(d.ms),scoring,attrs,trace,
+        rerank:!!(calls||failures),failed:failures>0};
+      if(call&&why==="missing_parent"&&armedAt&&lastRun&&at>=lastRun.end&&at<=Date.now()+1000&&
+         (!run||at<Number(run.startTimeUnixNano)/1e6||lateCalls.has(call))&&label(d.tool)){
+        if(lateSeen.get(call)===at)return;
+        if(!lastRun.manager?.deref()||lastRun.manager.deref()!==currentManager?.deref())publishShape(q,"session_mismatch");
+        else if(lateSeen.has(call))publishShape(q,"ambiguous");
+        else if(lateShapes.size>=128)publishShape(q,"capacity");
+        else{
+          if(lateSeen.size>=256)lateSeen.delete(lateSeen.keys().next().value!);
+          lateSeen.set(call,at);
+          lateShapes.set(call,{...q,after:lastRun.end,deadline:Date.now()+15000,manager:lastRun.manager});
+        }
+      }else publishShape(q,why,owner,parent);
       if(call&&parent){
         if(job)retire(call,"resolved");
         rankParents.delete(call);
@@ -1790,22 +1867,6 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
           ad.ranked=true;
           if(ad.span.endTimeUnixNano)completeAdvisor(call,ad);
         }
-        const kind=calls||failures?"RERANKER":"CHAIN";
-        const s=ad?newSpan(advisorIdentity(),"spotlight.rank",kind,parent):start("spotlight.rank",kind,parent);
-        const a=fields.get(s)!;
-        Object.assign(a,link,attributesForIds({"omp.entry.id":hostId(raw.id)}),{"gen_ai.tool.call.id":call});
-        if(reported!==undefined)a["omp.spotlight.rank.failures"]=reported;
-        if(calls!==undefined)a["omp.spotlight.rank.calls"]=calls;
-        for(const [k,value] of Object.entries({"rank.duration_ms":r.ms,"rank.cost_usd":r.costUsd,
-          "rank.tokens":r.tokens,"shape.duration_ms":d.ms})){
-          const n=num(value);
-          if(n!==undefined)a["omp.spotlight."+k]=n;
-        }
-        if(Number.isFinite(at)&&num(d.ms)!==undefined&&Number(d.ms)<86400000){
-          s.endTimeUnixNano=started;
-          s.startTimeUnixNano=String(BigInt(started)-BigInt(Math.round(Number(d.ms)*1e6)));
-        }
-        finish(s,{},failures>0);
       }
       if(!calls&&!failures)return;
       emit({"omp.spotlight.rank.calls":calls,"omp.spotlight.rank.tokens":num(r.tokens),
@@ -1843,7 +1904,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   }
   type ModelEntry=Extract<ReturnType<ExtensionContext["sessionManager"]["getEntries"]>[number],{type:"model_usage"}>;
   type AdvisorSource={sid:string;at:number;requestId?:string;responseId?:string};
-  let lastRun:(RunRef&{start:number;end:number})|undefined;
+  let lastRun:(RunRef&{start:number;end:number;manager?:WeakRef<ExtensionContext["sessionManager"]>})|undefined;
   function auxiliary(item:Omit<ModelEntry,"type"|"usage">&{usage:unknown},source?:AdvisorSource){
     const id=hostId(item.id),purpose=label(item.purpose)??"other";
     if(!id)return;
@@ -1863,10 +1924,14 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
     }
     const input=num(u?.input),output=num(u?.output),cacheRead=num(u?.cacheRead),cacheWrite=num(u?.cacheWrite);
     const tokens=num(u?.totalTokens),reasoningTokens=num(u?.reasoningTokens);
-    const dims={"omp.usage.purpose":purpose,"gen_ai.provider.name":provider,"gen_ai.request.model":model};
+    const error=status==="error"&&typeof item.errorMessage==="string"?item.errorMessage.slice(0,512):"";
+    const code=/^\s*(?:HTTP(?:\/\d(?:\.\d)?)?\s+)?([45]\d\d)(?=\s|:|$)/i.exec(error)?.[1];
+    const outcome=code==="429"?(/\bquota\b|insufficient_quota|quota_exceeded/i.test(error)?"quota":"rate_limited"):status;
+    const dims={"omp.usage.purpose":purpose,"gen_ai.provider.name":provider,"gen_ai.request.model":model,"omp.usage.outcome":outcome};
     const a:Attr={...dims,"omp.entry.id":id,"gen_ai.operation.name":item.judgment?"judgment":"chat","omp.stop_reason":stop,
       "llm.model_name":model,"llm.provider":provider,
       ...attributesForIds({"omp.entry.parent_id":hostId(item.parentId),"omp.model.role":label(item.role),"omp.api":label(item.api)})};
+    if(code)a["http.response.status_code"]=Number(code);
     if(source)Object.assign(a,{"omp.usage.source":"advisor_transcript"},attributesForIds({
       "gen_ai.response.request_id":source.requestId,"gen_ai.response.id":source.responseId}));
     if(usage.tokensMissing)a["omp.tokens_missing"]=true;
@@ -1898,23 +1963,52 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
     recordMetrics({"omp.auxiliary.calls":1,"omp.auxiliary.cost_usd":usd,"omp.auxiliary.tokens":tokens,
       "omp.auxiliary.duration_ms":durationMs,"omp.auxiliary.ttft_ms":ttftMs},s.startTimeUnixNano,dims,s.traceId);
     finish(s,a,isFailure(status));
+    return s;
   }
-  type AdvisorCursor={dev:number;ino:number;offset:number;id?:string};
+  type AdvisorCursor={dev:number;ino:number;offset:number;id?:string;batch?:{entry:string;tail:string;ids:Set<string>}};
   const advisorOffsets=new Map<string,AdvisorCursor>();
-  let armedAt=0,nextAdvisorPoll=0;
-  function advisorEntry(line:string,conversation:string){
+  let armedAt=0,nextAdvisorPoll=0,advisorPending=false;
+  function advisorEntry(line:string,conversation:string,cursor:AdvisorCursor){
     const row=objectFields(JSON.parse(line)),m=objectFields(row.message);
-    if(row.type!=="message"||m.role!=="assistant")return;
     const id=hostId(row.id),at=num(m.timestamp),end=isoTime(row.timestamp),stop=m.stopReason;
-    if(!id||!at||!Number.isSafeInteger(at)||at<armedAt||!Number.isFinite(end)||end<at||end>Date.now()+1000||
-       !stopLabel(stop)||typeof row.timestamp!=="string")return;
+    const prior=cursor.batch;
+    cursor.batch=undefined;
+    if(row.type!=="message"||!id||!at||!Number.isSafeInteger(at)||at<armedAt||!Number.isFinite(end)||
+       end<at||end>Date.now()+1000||typeof row.timestamp!=="string")return;
+    if(m.role==="toolResult"){
+      const call=toolId(m.toolCallId),item=call&&lateCalls.get(call);
+      if(!item)return;
+      if(!prior||prior.tail!==row.parentId||prior.ids.has(id)||
+         item.entry!==prior.entry||conversation!==item.conversation||
+         item.name!==m.toolName||typeof m.isError!=="boolean"||item.result||at<item.from||end-item.from>300000){
+        item.conflict=true;return;
+      }
+      item.result={id,parentId:prior.tail,end,failed:m.isError};
+      prior.ids.add(id);prior.tail=id;cursor.batch=prior;
+      return;
+    }
+    if(m.role!=="assistant"||!stopLabel(stop))return;
     const key=JSON.stringify([conversation,id]);
     if(journalSeen.has(key))return;
     journalSeen.add(key);
-    auxiliary({id,parentId:hostId(row.parentId)??null,timestamp:row.timestamp,purpose:"advisor",
+    const parent=auxiliary({id,parentId:hostId(row.parentId)??null,timestamp:row.timestamp,purpose:"advisor",
       provider:label(m.provider)??"unknown",model:label(m.model)??"unknown",api:label(m.api)??"unknown",
       stopReason:stop,usage:m.usage??{tokensMissing:true},duration:num(m.duration),ttft:num(m.ttft)},
       {sid:conversation,at,requestId:hostId(m.requestId),responseId:hostId(m.responseId)});
+    if(!parent||parent.parentSpanId||!agentId||!lastRun||stop!=="toolUse"||
+       !Array.isArray(m.content)||m.content.length>256)return;
+    cursor.batch={entry:id,tail:id,ids:new Set([id])};
+    for(const part of m.content){
+      if(part?.type!=="toolCall")continue;
+      const call=toolId(part.id),name=label(part.name);
+      if(!call||!name)continue;
+      if(at<=(lateShapes.get(call)?.after??lastRun.end))continue;
+      const old=lateCalls.get(call);
+      if(old){old.conflict=true;continue;}
+      if(lateCalls.size>=128)lateCalls.delete(lateCalls.keys().next().value!);
+      lateCalls.set(call,{conversation,entry:id,from:end,name,
+        parent:{traceId:parent.traceId,spanId:parent.spanId,session:root}});
+    }
   }
   function advisorUsage(manager:ExtensionContext["sessionManager"],baseline=false){
     if(cfg.config?.advisorUsage!==true||!sid)return;
@@ -1968,11 +2062,11 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
             if(!matches(fstatSync(fd))||!matches(lstatSync(path))||directory(dir)!==dir)continue;
             let start=0;
             for(let end=bytes.indexOf(10);end>=0;end=bytes.indexOf(10,start)){
-              try{advisorEntry(bytes.toString("utf8",start,end),id);}catch{warnings++;}
+              try{advisorEntry(bytes.toString("utf8",start,end),id,cursor);}catch{cursor.batch=undefined;warnings++;}
               start=end+1;
             }
             cursor.offset+=start; // Keep an unfinished line for the next checkpoint.
-            if(!start&&bytes.length===4*1024*1024){cursor.offset=st.size;warnings++;}
+            if(!start&&bytes.length===4*1024*1024){cursor.batch=undefined;cursor.offset=st.size;warnings++;}
           }finally{closeSync(fd);}
         }catch{warnings++;}
       }
@@ -1983,9 +2077,11 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
     if(!run&&sid&&journalReady&&sessionManager)journal({sessionManager});
   }
   function pollRanks(ctx?:Pick<ExtensionContext,"sessionManager">){
-    if(!ctx&&run&&armedAt&&Date.now()>=nextAdvisorPoll){
+    if(!ctx&&advisorPending&&!run){advisorPending=false;pollIdle();}
+    else if(!ctx&&armedAt&&(lateShapes.size||run&&Date.now()>=nextAdvisorPoll)){
       const manager=currentManager?.deref();
       if(manager)advisorUsage(manager);
+      settleAdvisors();
     }
     if(!journalReady||(!run&&!launches.size)||(!ctx&&!rankBatch&&!rankParents.size&&!tools.size&&!advisors.size&&!launches.size))return;
     const sessionManager=ctx?.sessionManager??currentManager?.deref();
@@ -1997,7 +2093,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
     try{
       if(sid&&manager.getSessionId()!==sid)return;
       currentManager=new WeakRef(manager);
-      if(!ranksOnly)advisorUsage(manager,baseline);
+      if(!ranksOnly||advisorPending){advisorPending=false;advisorUsage(manager,baseline);}
       expireLaunches();
       const entries=manager.getEntries();
       const cursor=ranksOnly?rankCursor:ledgerCursor;
@@ -2029,12 +2125,12 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
       }
       cursor.tail=entries.at(-1)?.id;
       if(!ranksOnly)Object.assign(rankCursor,cursor);
-      journalReady=true;rankBatch=0;settleWindows();
+      journalReady=true;rankBatch=0;settleWindows();settleAdvisors();
     }catch{warnings++;alert("auxiliary usage unavailable");}
   }
   function close(status:CaptureStatus, incomplete=false){
     settleReply();turnLeaf=undefined;
-    if(incomplete)pollRanks();
+    if(incomplete){pollRanks();settleAdvisors(true);}
     settleWindows();
     const interrupted=incomplete||status==="error"||status==="aborted";
     for(const item of follow.values())finishFollow(item,interrupted?"interrupted":"run_end");
@@ -2051,7 +2147,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
       summarizeRun(run,status,incomplete);
       if(status==="unknown")run.status={code:0};
       if(failed&&terminalHttp!==undefined)fields.get(run)!["http.response.status_code"]=terminalHttp;
-      lastRun={traceId:run.traceId,spanId:run.spanId,start:Math.round(Number(run.startTimeUnixNano)/1e6),end:Date.now()};
+      lastRun={traceId:run.traceId,spanId:run.spanId,manager:currentManager,start:Math.round(Number(run.startTimeUnixNano)/1e6),end:Date.now()};
       finish(run,{"gen_ai.operation.name":"invoke_agent","omp.incomplete":incomplete,"omp.run.status":status,
         ...(terminal?{"omp.stop_reason":terminal}:{})},failed);
     }
@@ -2059,7 +2155,8 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
     clearTurn();clearRequest();toolParents.clear();
   }
   function discardStream(){
-    advisorOffsets.clear();armedAt=0;lastRun=undefined;
+    advisorOffsets.clear();armedAt=0;advisorPending=false;lastRun=undefined;
+    lateCalls.clear();lateShapes.clear();lateSeen.clear();
     pendingReply=undefined;turnLeaf=undefined;clearTurn();
     settling.length=0;
     unlinkSpills(spillSession);spillSession=undefined;currentManager=undefined;rankBatch=0;
