@@ -12,6 +12,34 @@ function requireValid(ok) {
   if (!ok) throw new Error("Invalid or inconsistent standalone release");
 }
 
+// OMP1 contains ordered, non-overlapping replacements in one verified
+// index.ts. Each record is [start, end, inserted length] as big-endian u32
+// followed by the literal bytes. No path, executable patch or nested codec.
+const fileLimit = 256 * 1024;
+function restore(current, edits) {
+  requireValid(current.length > 0 && current.length <= fileLimit &&
+    edits.length > 4 && edits.subarray(0, 4).equals(Buffer.from("OMP1")));
+  const chunks = [];
+  let pos = 4, cursor = 0, size = 0, records = 0;
+  while (pos < edits.length) {
+    requireValid(++records <= 4096 && pos + 12 <= edits.length);
+    const start = edits.readUInt32BE(pos);
+    const end = edits.readUInt32BE(pos + 4);
+    const length = edits.readUInt32BE(pos + 8);
+    pos += 12;
+    requireValid((records === 1 || start > cursor) && start <= end && end <= current.length &&
+      (start !== end || length > 0) && pos + length <= edits.length);
+    size += start - cursor + length;
+    requireValid(size <= fileLimit);
+    chunks.push(current.subarray(cursor, start), edits.subarray(pos, pos + length));
+    cursor = end;
+    pos += length;
+  }
+  requireValid(size + current.length - cursor <= fileLimit);
+  chunks.push(current.subarray(cursor));
+  return Buffer.concat(chunks);
+}
+
 export function verifySender(event, env) {
   requireValid(env.GITHUB_EVENT_NAME === "repository_dispatch" &&
     env.GITHUB_REPOSITORY === "Actu4l-Human/omp-observability" &&
@@ -30,7 +58,7 @@ export function planRelease(payload, pkg, current) {
   requireValid(typeof version === "string" && stable.test(version) &&
     typeof sha256 === "string" && sha.test(sha256) &&
     (fields === "sha256,version" || fields === "replaces,sha256,source,version" ||
-      fields === "replaces,sha256,sourceBr,version"));
+      fields === "replaces,sha256,sourceBr,version" || fields === "deltaBr,replaces,sha256,version"));
 
   const before = pkg.version.split(".").map(Number);
   const after = version.split(".").map(Number);
@@ -42,20 +70,21 @@ export function planRelease(payload, pkg, current) {
     return;
   }
   let next = current;
-  if (fields.startsWith("replaces,")) {
-    const brotli = fields === "replaces,sha256,sourceBr,version";
-    const source = brotli ? payload.sourceBr : payload.source;
+  if (fields !== "sha256,version") {
+    const delta = fields === "deltaBr,replaces,sha256,version";
+    const brotli = delta || fields === "replaces,sha256,sourceBr,version";
+    const source = delta ? payload.deltaBr : brotli ? payload.sourceBr : payload.source;
     requireValid(typeof replaces === "string" && replaces === existing &&
       typeof source === "string" && source.length <= (brotli ? 63000 : 60000) && source.length % 4 === 0 &&
       /^[A-Za-z0-9+/]+={0,2}$/.test(source));
     const packed = Buffer.from(source, "base64");
     requireValid(packed.toString("base64") === source);
     const decode = brotli ? brotliDecompressSync : gunzipSync;
-    const { buffer, engine } = decode(packed, { maxOutputLength: 256 * 1024, info: true });
+    const { buffer, engine } = decode(packed, { maxOutputLength: fileLimit, info: true });
     requireValid(engine.bytesWritten === packed.length);
-    next = buffer;
+    next = delta ? restore(current, buffer) : buffer;
   }
-  requireValid(digest(next) === sha256);
+  requireValid(next.length <= fileLimit && digest(next) === sha256);
   const text = new TextDecoder("utf-8", { fatal: true }).decode(next);
   requireValid(text.startsWith("// SPDX-License-Identifier: AGPL-3.0-or-later\n") &&
     text.includes('must(value.capture==="full"') && text.includes('join(root,"connection.json")') &&

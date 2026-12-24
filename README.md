@@ -84,7 +84,12 @@ The automated publisher calls the notification workflow directly after creating 
 
 ### Verified upstream releases
 
-An authenticated `standalone-release` delivery can advance this package to a newer stable version. The normal delivery carries the version and the approved SHA-256 of `index.ts`. A code update can include a compressed standalone entry point and the digest it replaces. The receiver accepts one compressed format per code update, either `sourceBr` (Brotli) or `source` (legacy gzip). The limit is 63,000 base64 characters for Brotli and 60,000 for gzip. Both stop at 256 KiB after decompression. The approval digest covers the exact decompressed file. An unexpected public edit stops the update. This workflow never fetches upstream repositories, installations or settings.
+An authenticated `standalone-release` delivery can advance this package to a newer stable version. The normal delivery carries the version and the approved SHA-256 of `index.ts`. A code update also identifies the exact file it replaces and uses one of three encodings.
+
+- `deltaBr` carries Brotli-compressed `OMP1` edits against the verified local `index.ts`. Up to 4,096 ordered byte ranges can be replaced with literal bytes. Edits cannot select another file or run a command.
+- `sourceBr` carries the full entry point in Brotli. The legacy `source` format uses gzip.
+
+Brotli deliveries allow up to 63,000 base64 characters and gzip up to 60,000. Decoded edits and the final file each have a 256 KiB limit. The receiver verifies the SHA-256 of the complete result before staging it and checks the same source and opt-in rules for every encoding. A changed base, ambiguous encoding, trailing data or digest mismatch stops the update. This workflow never fetches upstream repositories, installations or settings.
 
 [Verify and release](.github/workflows/verify.yml) accepts deliveries from the configured App on `main`. It tests the proposed files on Windows and Linux with both supported OMP targets, runs type checking and scans for credentials. A separate job reconstructs the files from the same delivery without executing the extension. It commits only `package.json` and, when changed, `index.ts`. A normal push verifies that commit again before publishing and notifying the marketplace. Repeated or older versions leave the branch unchanged.
 
