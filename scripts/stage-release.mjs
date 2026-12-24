@@ -2,7 +2,7 @@
 import { createHash } from "node:crypto";
 import { appendFileSync, lstatSync, readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-import { gunzipSync } from "node:zlib";
+import { brotliDecompressSync, gunzipSync } from "node:zlib";
 
 const digest = bytes => createHash("sha256").update(bytes).digest("hex");
 const stable = /^(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/;
@@ -25,11 +25,12 @@ export function planRelease(payload, pkg, current) {
   requireValid(pkg.name === "@actu4l-human/omp-observability" &&
     pkg.license === "AGPL-3.0-or-later" && JSON.stringify(pkg.omp?.extensions) === '["./index.ts"]' &&
     typeof pkg.version === "string" && stable.test(pkg.version));
-  const { version, sha256, replaces, source } = payload ?? {};
+  const { version, sha256, replaces } = payload ?? {};
   const fields = Object.keys(payload ?? {}).sort().join(",");
   requireValid(typeof version === "string" && stable.test(version) &&
     typeof sha256 === "string" && sha.test(sha256) &&
-    (fields === "sha256,version" || fields === "replaces,sha256,source,version"));
+    (fields === "sha256,version" || fields === "replaces,sha256,source,version" ||
+      fields === "replaces,sha256,sourceBr,version"));
 
   const before = pkg.version.split(".").map(Number);
   const after = version.split(".").map(Number);
@@ -41,11 +42,18 @@ export function planRelease(payload, pkg, current) {
     return;
   }
   let next = current;
-  if (fields.includes("source")) {
+  if (fields.startsWith("replaces,")) {
+    const brotli = fields === "replaces,sha256,sourceBr,version";
+    const source = brotli ? payload.sourceBr : payload.source;
     requireValid(typeof replaces === "string" && replaces === existing &&
-      typeof source === "string" && source.length <= 60000 && source.length % 4 === 0 &&
+      typeof source === "string" && source.length <= (brotli ? 63000 : 60000) && source.length % 4 === 0 &&
       /^[A-Za-z0-9+/]+={0,2}$/.test(source));
-    next = gunzipSync(Buffer.from(source, "base64"), { maxOutputLength: 256 * 1024 });
+    const packed = Buffer.from(source, "base64");
+    requireValid(packed.toString("base64") === source);
+    const decode = brotli ? brotliDecompressSync : gunzipSync;
+    const { buffer, engine } = decode(packed, { maxOutputLength: 256 * 1024, info: true });
+    requireValid(engine.bytesWritten === packed.length);
+    next = buffer;
   }
   requireValid(digest(next) === sha256);
   const text = new TextDecoder("utf-8", { fatal: true }).decode(next);
