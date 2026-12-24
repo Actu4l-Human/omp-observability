@@ -21,6 +21,11 @@ Enabling `full` exports system and user prompts, assistant output, tool argument
 
 The extension runs with your OMP account's permissions. It reads profile configuration and session events, writes usage history and optional stop and export files, and sends HTTPS requests to your configured gateway. Optional shared control uses a local or mounted directory. There is no hosted telemetry service or bundled server.
 
+**Upgrading to 3.0.7** changes two defaults inside a profile that already opted in to `full`. Missing flags enable both options. Before starting OMP, use `"spotlightContent": false` or `"advisorUsage": false` in the new version's private `settings.json` to exclude the corresponding feature. Earlier versions do not recognize `advisorUsage`. Installing the extension alone still leaves capture disabled.
+
+- Spotlight comparisons may contain original text and withheld candidates the model never saw. The observer follows decisions made by OMP.
+- Advisor usage comes from newly appended assistant records in the owning session's separate advisor journals. It includes usage, timing, model and correlation metadata. The usage reader excludes prompts, replies, tool bodies and credential fields. It requires a persisted session and skips existing history on activation. The extension does not turn on the advisor.
+
 ## Configure one profile
 
 1. Close OMP. In the active **agent directory** (normally `~/.omp/agent` or `%USERPROFILE%\.omp\agent`), create a private `observability` directory. Use its native filesystem. On Linux and macOS use owner-only mode `0700` for the directory and `0600` for files. On Windows restrict the ACL to your account and trusted administrators. Avoid symlinks, shared directories, repositories and synchronized folders.
@@ -37,12 +42,14 @@ The extension runs with your OMP account's permissions. It reads profile configu
 ```
 
 4. Use a lowercase HTTPS origin without a path, trailing slash, query or embedded credentials. A non-default port is allowed. Use a dedicated 64-character lowercase hexadecimal ingest token. The gateway must accept bearer-authenticated OTLP/HTTP JSON at `/v1/traces` and `/v1/metrics` and respond with HTTP 200 and JSON. Redirects are rejected. Keep TLS verification enabled.
-5. Restart and check `/otel doctor` for the persistent stop. To opt in, close OMP, remove **only your intentional setup stop**, restart in an isolated workspace and run `/otel explain`, `/otel test` and `/otel status`. The probe sends a synthetic trace and gauge without calling a model. Confirm the exact ID in both destinations. Acceptance alone cannot prove storage.
+5. Restart and check `/otel doctor` for the persistent stop. To opt in, close OMP, remove **only your intentional setup stop**, restart in an isolated workspace and run `/otel explain`, `/otel test` and `/otel status`. The probe sends a synthetic trace and gauge without calling a model. Starting in 3.0.7, check `omp.transport.check` in `validationProject` and match the exact ID in both destinations. Acceptance alone cannot prove storage.
 6. Close and restart OMP after any settings, credential or endpoint change. Invalid files, changed settings, unavailable control directories and stop markers block capture. If setup fails, inspect file locations, permissions, host version, gateway TLS and token format privately.
 
 For optional shared control add `controlDir` as an absolute trusted directory in `connection.json`. Administrators control `DISABLED` and optional `settings.json` there. Shared settings must match the local file byte for byte. Do not share `connection.json`. Use `/otel test end-to-end` and `/otel health` only with a compatible independent broker, its request/report directories and health publisher.
 
 ## Operate and remove
+
+In 3.0.7, a linked agent shares the owning `session.id` while `gen_ai.conversation.id` identifies its own OMP journal. Filter on `omp.operation` for stable operation keys. Agent, model and tool names include reported qualifiers. Real ranking attempts use RERANKER. A zero-call control uses CHAIN. An advisor review that starts after the final answer can appear as an independent LLM trace in the session. Compare `omp.auxiliary.*` by purpose with foreground usage separately to avoid double counting.
 
 | Command | Effect |
 | --- | --- |
@@ -77,7 +84,7 @@ The automated publisher calls the notification workflow directly after creating 
 
 ### Verified upstream releases
 
-An authenticated `standalone-release` delivery can advance this package to a newer stable version. The normal delivery carries the version and the approved SHA-256 of `index.ts`. A code update can include a compressed standalone entry point and the digest it replaces. An unexpected public edit stops the update. This workflow never fetches upstream repositories, installations or settings.
+An authenticated `standalone-release` delivery can advance this package to a newer stable version. The normal delivery carries the version and the approved SHA-256 of `index.ts`. A code update can include a compressed standalone entry point and the digest it replaces. The receiver accepts one compressed format per code update, either `sourceBr` (Brotli) or `source` (legacy gzip). The limit is 63,000 base64 characters for Brotli and 60,000 for gzip. Both stop at 256 KiB after decompression. The approval digest covers the exact decompressed file. An unexpected public edit stops the update. This workflow never fetches upstream repositories, installations or settings.
 
 [Verify and release](.github/workflows/verify.yml) accepts deliveries from the configured App on `main`. It tests the proposed files on Windows and Linux with both supported OMP targets, runs type checking and scans for credentials. A separate job reconstructs the files from the same delivery without executing the extension. It commits only `package.json` and, when changed, `index.ts`. A normal push verifies that commit again before publishing and notifying the marketplace. Repeated or older versions leave the branch unchanged.
 

@@ -8,6 +8,9 @@ import {tmpdir} from 'node:os';
 import {bind,resolveSettings} from '../index.ts';
 
 const platform=process.platform==='linux'&&process.env.WSL_DISTRO_NAME?'wsl':process.platform;
+// Exercise the installed baseline and the incoming standalone release with the same suite.
+const legacy=pkg.version==='3.0.6';
+const operation=s=>legacy?s.name:s.a['omp.operation'];
 const token="c".repeat(64);
 const sessionId='00000001-0001-4000-8000-000000000001';
 async function harness(t,overrides={},respond=()=>Response.json({}),context={}){
@@ -44,6 +47,23 @@ function installed(t, modify=()=>{}, managed=false){
  const windows=process.platform==='win32';
  return {cfg:resolveSettings({windows,instance:windows?'workstation-windows':'workstation-wsl',home:root,controlDir,settingsFile},cwd),state,cwd,controlDir};
 }
+test('full profile capture defaults and exclusions match the installed version',async t=>{
+ const {cfg}=installed(t);
+ if(legacy){
+  assert.equal(cfg.config.spotlightContent,undefined);
+  assert.equal(cfg.config.advisorUsage,undefined);
+  return;
+ }
+ assert.equal(cfg.config.spotlightContent,true);
+ assert.equal(cfg.config.advisorUsage,true);
+ const excluded=installed(t,d=>{d.spotlightContent=false;d.advisorUsage=false;}).cfg;
+ assert.equal(excluded.config.spotlightContent,false);
+ assert.equal(excluded.config.advisorUsage,false);
+ assert.throws(()=>installed(t,d=>{d.advisorUsage='true';}));
+ const h=await harness(t,cfg);
+ assert.match(await h.cmd('doctor'),/Spotlight originals=enabled.*advisor usage=enabled/);
+});
+
 test('one /otel entry exposes the available actions and completes full nested arguments',async t=>{
  const h=await harness(t);
  assert.deepEqual(Object.keys(h.commands),['otel']);
@@ -115,9 +135,9 @@ test('terminal agent status respects continuations and recovered retries',async 
  h.emit('agent_start');h.emit('agent_end',{messages:[failure,{role:'user',content:'new turn with no response'}]});
  h.emit('agent_start');sendAnswer(h,failure);h.emit('auto_retry_end',{attempt:1,success:false});h.emit('agent_end',{messages:[failure]});
  await h.state();
- const roots=h.spans().filter(s=>s.name==='agent.run');
+ const roots=h.spans().filter(s=>operation(s)==='agent.run');
  assert.deepEqual(roots.map(s=>[s.status.code,s.a['omp.run.status']]),[[1,'ok'],[2,'aborted'],[0,'unknown'],[2,'error']]);
- const replies=h.spans().filter(s=>s.name==='llm.chat');
+ const replies=h.spans().filter(s=>operation(s)==='llm.chat');
  assert.deepEqual(replies.map(s=>s.traceId),[roots[0].traceId,roots[0].traceId,roots[1].traceId,roots[3].traceId]);
  assert.deepEqual(replies.map(s=>s.a['omp.request.attempt']),['1','2','1','1']);
  assert.equal(h.metrics().filter(m=>m.name==='omp.runs.failed').length,2);
@@ -285,7 +305,7 @@ test('spotlight shaping reaches tool spans and metrics',async t=>{
   h.emit('tool_execution_end',{...call,result:{content:'sample',details:spotlight?{spotlight}:{}}});
  }
  h.emit('agent_end');await h.state();
- const tools=h.spans().filter(s=>s.name==='tool.execute').map(s=>s.a);
+ const tools=h.spans().filter(s=>operation(s)==='tool.execute').map(s=>s.a);
  assert.deepEqual(tools.map(a=>a['omp.spotlight.outcome']),['applied','held_out','unchanged',undefined]);
  assert.equal(tools[0]['omp.spotlight.steps'],'outline,seen');
  assert.equal(tools[0]['omp.spotlight.in_tokens'],'5000');assert.equal(tools[0]['omp.spotlight.saved_tokens'],'600');
@@ -314,7 +334,7 @@ test('spotlight journal entries report ranking once and stamp the run',async t=>
  assert.deepEqual(metricPoints(metrics,'omp.spotlight.rank.duration_ms','gauge').map(p=>p.value),[310,292]);
  assert.deepEqual(metricPoints(metrics,'omp.spotlight.rank.cost_usd').map(p=>p.value),[0.0012]);
  assert.equal(metricPoints(metrics,'omp.cost.estimated_usd').length,0);
- const run=h.spans().find(s=>s.name==='agent.run');
+ const run=h.spans().find(s=>operation(s)==='agent.run');
  assert.equal(run.a['omp.spotlight.model'],'whiskers-latest');assert.equal(run.a['omp.spotlight.holdout_share'],0.05);
  assert.equal(run.a['omp.spotlight.thinking'],'med');assert.equal(run.a['omp.spotlight.score_free_share'],0.15);
  h.emit('agent_start');h.emit('agent_end');await h.state();
@@ -388,9 +408,9 @@ test('resuming restores the latest Spotlight config without replaying journal ev
  await h.cmd('on');await run();
  sid='d4f31b69-86bc-41f9-a04b-20568042f08f';entries=[];
  await h.emit('session_switch');await run();
- assert.deepEqual(h.spans().filter(s=>s.name==='agent.run').map(s=>s.a['omp.spotlight.model']),
+ assert.deepEqual(h.spans().filter(s=>operation(s)==='agent.run').map(s=>s.a['omp.spotlight.model']),
   ['before-pause','before-pause','after-pause',undefined]);
- assert.ok(!h.spans().some(s=>s.name==='llm.auxiliary'));
+ assert.ok(!h.spans().some(s=>operation(s)==='llm.auxiliary'));
  assert.ok(!h.metrics().some(m=>/^(omp\.spotlight\.rank\.|omp\.auxiliary\.|omp\.tool\.approval)/.test(m.name)));
 });
 
@@ -438,8 +458,8 @@ test('startup lock saturation reports local ledger loss independently of remote 
   api:'anthropic-messages',stopReason:'stop',timestamp:new Date().toISOString(),usage:{totalTokens:3,cost:{total:0.02}}});
  h.emit('agent_end');
  assert.match(await h.state(),/dropped=0 metricDrops=0 .*localUsageDeferred=128 localUsageLost=1 .*localUsageSaturated=1/);
- assert.equal(h.spans().filter(s=>s.name==='llm.chat').length,128);
- assert.equal(h.spans().filter(s=>s.name==='llm.auxiliary').length,1);
+ assert.equal(h.spans().filter(s=>operation(s)==='llm.chat').length,128);
+ assert.equal(h.spans().filter(s=>operation(s)==='llm.auxiliary').length,1);
  assert.equal(h.notices.filter(n=>n.includes('local usage row lost')).length,1);
  assert.equal(readFileSync(lock,'utf8'),`${process.pid}\n`);
  unlinkSync(lock);
@@ -468,7 +488,7 @@ test('ledger write rejection counts as loss but not lock saturation',async t=>{
  sendAnswer(h,answer('stop',{responseId:'rejected-3'}));h.emit('agent_end');
  assert.match(await h.state(),/localUsageDeferred=0 localUsageLost=3 localUsageWriteFailures=3 localUsageSaturated=0/);
  assert.equal(h.notices.filter(n=>n.includes('local usage row lost')).length,2);
- assert.equal(h.spans().filter(s=>s.name==='llm.chat').length,3);
+ assert.equal(h.spans().filter(s=>operation(s)==='llm.chat').length,3);
  rmSync(ledger,{recursive:true});
  assert.match(await h.cmd('cost'),/responses=0.*incomplete local coverage.*3 row/);
 });
@@ -497,7 +517,7 @@ test('operator diagnostics warn that an independent native destination cannot be
 });
 
 test('doctor, health and trace distinguish local checks from stored data',async t=>{
- const {cfg,controlDir}=installed(t,p=>{p.phoenixOrigin='https://phoenix.example.invalid';p.phoenixProjects={'development':'UHJvamVjdDox'};},true);
+ const {cfg,controlDir}=installed(t,p=>{p.phoenixOrigin='https://phoenix.example.invalid';p.phoenixProjects={[legacy?'development':'validation']:'UHJvamVjdDox'};},true);
  const h=await harness(t,cfg);
  assert.match(await h.cmd('doctor'),/settings.*ready/i);
  const healthy=JSON.stringify({ok:true,checkedAt:new Date().toISOString(),latencyMs:1});
@@ -540,25 +560,26 @@ test('ordinary shell and search capture full content in a non-Git workspace',asy
  }
  sendAnswer(h,answer('stop',{content:'The ordinary tool results were useful.'}));
  h.emit('turn_end');h.emit('agent_end');await h.state();
- const tools=h.spans().filter(s=>s.name==='tool.execute');
+ const tools=h.spans().filter(s=>operation(s)==='tool.execute');
  assert.deepEqual(tools.map(s=>s.a['gen_ai.tool.call.id']),['tool/bash:1','tool/grep:2']);
  assert.match(tools[0].a['input.value'],/printf/);
  assert.match(tools[1].a['input.value'],/opening hours/);
  assert.deepEqual(tools.map(s=>s.a['output.value']),['ordinary shell result','notes.txt: synthetic opening hours']);
- assert.equal(h.spans().find(s=>s.name==='agent.run').a['input.value'],'check opening hours');
- assert.equal(h.spans().find(s=>s.name==='llm.chat').a['output.value'],'The ordinary tool results were useful.');
+ assert.equal(h.spans().find(s=>operation(s)==='agent.run').a['input.value'],'check opening hours');
+ assert.equal(h.spans().find(s=>operation(s)==='llm.chat').a['output.value'],'The ordinary tool results were useful.');
 });
 
 for(const matching of [false,true])test(`end-to-end verification requires exact ${matching?'stored':'report'} tuple`,async t=>{
  const {cfg,controlDir}=installed(t,undefined,true);
+ const project=legacy?cfg.project:cfg.config.validationProject;
  const h=await harness(t,cfg,(_url,init)=>{
   const probe=JSON.parse(init.body).resourceSpans?.[0].scopeSpans[0].spans[0];
-  if(probe)writeFileSync(join(controlDir,'reports',probe.traceId+'.json'),JSON.stringify({id:probe.traceId,project:cfg.project,client:matching?cfg.instance:'other-client',stored:true,traceCount:1,metricCount:1,latencyMs:25}));
+  if(probe)writeFileSync(join(controlDir,'reports',probe.traceId+'.json'),JSON.stringify({id:probe.traceId,project,client:matching?cfg.instance:'other-client',stored:true,traceCount:1,metricCount:1,latencyMs:25}));
   return Response.json({});
  });
  const result=await h.cmd('test','end-to-end');
  const trace=h.spans()[0].traceId;
- assert.deepEqual(JSON.parse(readFileSync(join(controlDir,'requests',trace+'.json'),'utf8')),{id:trace,project:cfg.project,client:cfg.instance});
+ assert.deepEqual(JSON.parse(readFileSync(join(controlDir,'requests',trace+'.json'),'utf8')),{id:trace,project,client:cfg.instance});
  assert.match(result,matching?/VERIFIED/:/ACK.*not verified/i);
  assert.equal(h.posts.length,2);
  if(process.platform!=='win32')assert.equal(lstatSync(join(controlDir,'requests',trace+'.json')).mode&0o777,0o640);
@@ -573,10 +594,10 @@ test("hierarchy, dual conventions, public text and verbatim tool content",async 
  emit("turn_end");emit("agent_end");await emit("session_shutdown");
  assert.equal(posts[0].auth,"Bearer "+token);
  assert.doesNotMatch(posts.map(p=>p.body).join(""),/HIDDEN|IMAGE_CANARY/);
- const ss=spans(),by=n=>ss.find(s=>s.name===n),root=by("agent.run"),llm=by("llm.chat"),tool=by("tool.execute");
+ const ss=spans(),by=n=>ss.find(s=>operation(s)===n),root=by("agent.run"),llm=by("llm.chat"),tool=by("tool.execute");
  assert.match(tool.a["input.value"],/BAD_PASS/);assert.match(tool.a["output.value"],/BAD_BEARER/);
  assert.equal(root.a["input.value"],"explain this");assert.equal(root.a["omp.system_prompt"],"lab\nsystem");
- assert.equal(llm.a["output.value"],"hello world");assert.equal(llm.a["omp.context.tokens"],"456");
+ assert.equal(llm.a["output.value"],"hello world");assert.equal(llm.a["omp.context.tokens"],legacy?"456":"16");
  assert.equal(llm.a["llm.token_count.total"],"20");assert.equal(llm.a["gen_ai.usage.input_tokens"],"16");
  assert.equal(llm.a["openinference.span.kind"],"LLM");assert.equal(tool.status.code,2);
  assert.match(tool.a["input.value"],/print example/);assert.match(tool.a["output.value"],/tool output/);
@@ -591,7 +612,7 @@ test('provider hook selects only system text, with no fabricated host IDs',async
   emit('message_end',{message:answer()});emit('agent_end');
  }
  await emit('session_shutdown');
- const roots=spans().filter(s=>s.name==='agent.run');
+ const roots=spans().filter(s=>operation(s)==='agent.run');
  assert.equal(roots.length,2);
  assert.notEqual(roots[0].traceId,roots[1].traceId);
  for(const s of roots)assert.equal(s.a['omp.system_prompt'],'lab sys');
@@ -601,7 +622,7 @@ test('provider hook selects only system text, with no fabricated host IDs',async
   for(const key of ['session.id','gen_ai.conversation.id','gen_ai.agent.id','omp.entry.id'])assert.ok(!Object.hasOwn(s.a,key),key);
  }
  const rows=usageRows(state);
- const replies=spans().filter(s=>s.name==='llm.chat');
+ const replies=spans().filter(s=>operation(s)==='llm.chat');
  assert.equal(rows.length,2);
  assert.equal(new Set(rows.map(row=>row.id)).size,2);
  for(const [i,row] of rows.entries()){
@@ -642,10 +663,11 @@ function values(h,name){return points(h,name).map(p=>p.asDouble);}
 
 test('completed provider responses correlate with native request metadata, without leaking headers or carrying IDs forward',async t=>{
  const {cfg,state}=installed(t);
+ let persisted;
  const entryId='00000000000040008000000000000002';
  const h=await harness(t,cfg,undefined,{
   agent:{kind:'main',id:'Main@fixture',name:'main',depth:0},
-  sessionManager:{getSessionId:()=>sessionId,getLeafId:()=>entryId},
+  sessionManager:{getSessionId:()=>sessionId,getLeafId:()=>legacy?entryId:persisted?.id??'user',getEntry:id=>id===entryId?persisted:undefined},
  });
  const responseId='response/fixture:01',requestId='req@fixture:01';
  h.emit('agent_start');h.emit('turn_start');
@@ -653,11 +675,12 @@ test('completed provider responses correlate with native request metadata, witho
  h.emit('after_provider_response',{status:200,requestId,headers:{'x-extra':'UNEXPORTED_HEADER'},metadata:{details:'UNEXPORTED_METADATA'}});
  h.emit('message_start',{message:{role:'assistant'}});
  sendAnswer(h,answer('stop',{
-  provider:'openrouter',model:'configured/alias',responseId,upstreamProvider:'OpenAI',upstreamModel:'served-model',serviceTier:'priority',
+  timestamp:1500,provider:'openrouter',model:'configured/alias',responseId,upstreamProvider:'OpenAI',upstreamModel:'served-model',serviceTier:'priority',
   ttft:320,longestSilenceMs:1700,duration:2000,completedAt:Date.now(),
   providerRetries:[{at:Date.now()-480,attempt:1,status:429,delayMs:480,reason:'UNEXPORTED_RETRY_DETAIL'}],
   usage:{input:10,output:24,cacheRead:7,cacheWrite:0,reasoningTokens:3,contextTokens:750,totalTokens:41,cost:{total:0.12}},
  }));
+ persisted={type:'message',id:entryId,message:answer('stop',{timestamp:1500,responseId,model:'configured/alias',provider:'openrouter'})};
  // Inspect the completed request before another turn supersedes it.
  const detail=await h.cmd('request');
  assert.ok(detail.includes(requestId));
@@ -666,7 +689,7 @@ test('completed provider responses correlate with native request metadata, witho
  h.emit('after_provider_response',{status:200,headers:{}});
  h.emit('message_start',{message:{role:'assistant'}});
  sendAnswer(h,answer());h.emit('turn_end');h.emit('agent_end');await h.state();
- const [first,second]=h.spans().filter(s=>s.name==='llm.chat');
+ const [first,second]=h.spans().filter(s=>operation(s)==='llm.chat');
  assert.equal(first.a['session.id'],sessionId);
  assert.equal(first.a['gen_ai.agent.id'],'Main@fixture');
  assert.equal(first.a['gen_ai.agent.name'],'main');
@@ -856,16 +879,22 @@ test('interleaved subagent lifecycle cannot write the child reply into the main 
  h.emit('message_end',{message:answer('stop',{responseId:'rsp-child-01',content:'child exploration result'})},child);
  h.emit('agent_end',{},child);
  sendAnswer(h,answer('stop',{responseId:'rsp-parent-01',content:'main task result'}));h.emit('agent_end');await h.state();
- const roots=h.spans().filter(s=>s.name==='agent.run');
- const replies=h.spans().filter(s=>s.name==='llm.chat');
+ const roots=h.spans().filter(s=>operation(s)==='agent.run');
+ const replies=h.spans().filter(s=>operation(s)==='llm.chat');
  assert.equal(roots.length,2);assert.equal(replies.length,2);
  const byAgent=id=>replies.find(s=>s.a['gen_ai.agent.id']===id);
  assert.equal(byAgent('Main').a['output.value'],'main task result');
  assert.equal(byAgent('Main').a['session.id'],sessionId);
  const result=byAgent('0-Explore');
- assert.equal(result.a['output.value'],'child exploration result');assert.equal(result.a['session.id'],childId);
+ assert.equal(result.a['output.value'],'child exploration result');assert.equal(result.a['session.id'],legacy?childId:sessionId);
+ assert.equal(result.a['gen_ai.conversation.id'],childId);
  assert.equal(result.a['gen_ai.agent.name'],'explore');assert.equal(result.a['omp.agent.parent_id'],'Main');
- assert.equal(result.a['omp.entry.id'],'entry-child-01');
+ assert.equal(result.a[legacy?'omp.entry.id':'omp.context.leaf_id'],'entry-child-01');
+ if(!legacy){
+  assert.equal(result.a['omp.entry.id'],undefined);
+  assert.equal(result.name,'chat claude-lab');
+  assert.equal(roots.find(s=>s.a['gen_ai.agent.id']==='0-Explore').name,'invoke_agent explore');
+ }
  assert.notEqual(byAgent('Main').spanId,result.spanId);
  const rows=usageRows(state);
  const childRow=rows.find(row=>row.id==='rsp-child-01');
@@ -1014,7 +1043,7 @@ test("two agent runs match Windows usage and keep separate trace IDs",async t=>{
  assert.equal(metricPoints(h.metrics(),'omp.runs').length,2);
  assert.equal(metricPoints(h.metrics(),'omp.sessions').length,1);
  assert.match(await h.cmd("usage"),/tokens=67101 usd=0.199491200/);
- const roots=h.spans().filter(s=>s.name==='agent.run');
+ const roots=h.spans().filter(s=>operation(s)==='agent.run');
  assert.equal(roots.length,2);assert.equal(roots[0].a["session.id"],roots[1].a["session.id"]);
  assert.notEqual(roots[0].traceId,roots[1].traceId);
  const msg=await h.cmd('session');for(const r of roots)assert.ok(msg.includes(r.traceId));
@@ -1046,8 +1075,8 @@ for(const instance of ['workstation-wsl','workstation-windows']){
     h.emit('message_end',{message:{role:'assistant',content:'protected '+token,usage:{totalTokens:15},provider:"omniroute",model:"example/model"}});
     h.emit('turn_end');h.emit('agent_end');await h.state();
     exactResources(h.posts,instance);
-    assert.equal(h.spans().find(s=>s.name==='agent.run').a['input.value'],'marker '+token);
-    assert.equal(h.spans().find(s=>s.name==='agent.run').a['omp.system_prompt'].length,49000);
+    assert.equal(h.spans().find(s=>operation(s)==='agent.run').a['input.value'],'marker '+token);
+    assert.equal(h.spans().find(s=>operation(s)==='agent.run').a['omp.system_prompt'].length,49000);
   });
 }
 test("unsafe client cannot inject a resource label",async t=>{
@@ -1061,7 +1090,7 @@ test('resume keeps the exact OMP session ID, and a branch uses the new OMP ID',a
  const branchId='0b3dfeff-620a-40dc-bc79-31b4a2e00abc';
  h.ctx.sessionManager={getSessionId:()=>branchId};
  await h.emit('session_branch');h.emit('agent_start');h.emit('agent_end');await h.state();
- const rootIds=h.spans().filter(s=>s.name==='agent.run').map(s=>[s.a['session.id'],s.a['gen_ai.conversation.id']]);
+ const rootIds=h.spans().filter(s=>operation(s)==='agent.run').map(s=>[s.a['session.id'],s.a['gen_ai.conversation.id']]);
  assert.deepEqual(rootIds,[[sessionId,sessionId],[sessionId,sessionId],[branchId,branchId]]);
 });
 test("throttled failure notice is sanitized",async t=>{
@@ -1085,6 +1114,6 @@ test("component cost series stay separate from total and unknown values stay abs
  assert.equal(values["omp.cost.estimated_usd"],0.14);
  assert.equal(values["omp.cost.cache_read_usd"],0.01);
  assert.equal(values["omp.cost.cache_write_usd"],undefined);
- assert.equal(h.spans().find(s=>s.name==='llm.chat').a["omp.cost.input_uncached_usd"],0.1);
+ assert.equal(h.spans().find(s=>operation(s)==='llm.chat').a["omp.cost.input_uncached_usd"],0.1);
  assert.match(await h.cmd("usage"),/usd=0.140000000/);
 });
