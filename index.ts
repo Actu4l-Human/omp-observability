@@ -11,15 +11,66 @@ import { Buffer } from "node:buffer";
 type Attr = Record<string,string|number|boolean>;
 type Span = {traceId:string;spanId:string;parentSpanId?:string;name:string;kind:number;startTimeUnixNano:string;endTimeUnixNano?:string;attributes?:unknown[];status?:{code:number;message?:string}};
 type Observation=(event:ExtensionEvent,ctx:ExtensionContext)=>void;
-type Receipt={state:JobState;source:JobSource;at:number;settledAtMs:number;durationMs:number;exitCode?:number;timedOut:boolean};
-type Ticket={hash:string;stamp:number;at:number;result?:Receipt};
-type RunRef=Pick<Span,"traceId"|"spanId">&{session?:string;handoffs?:Set<Ticket>};
+type Receipt={state:JobState;source:JobSource;notify?:boolean;at:number;settledAtMs:number;durationMs:number;exitCode?:number|null;timedOut?:boolean|null};
+type FailureEvidence={timedOut?:boolean;exitCode?:number;timeoutSeconds?:number};
+type Ticket={hash:string;stamp:number;at:number;result?:Receipt;failure?:FailureEvidence|null};
+type RunRef=Pick<Span,"traceId"|"spanId">&{session?:string;handoffs?:Set<Ticket>;answers?:AnswerInbox};
+type AnswerProof={owner:string;hash:string;at:number};
+type AnswerInbox={pending:Set<AnswerProof>;closed:boolean};
+type AnswerStatus="wait"|"notification"|"cancelled"|"unconfirmed";
+type TaskLaunch={call:string;state:"running"|"completed"|"cancelled"|"ambiguous"};
+function answerBodies(content:unknown,jobs:Record<string,unknown>[],notification:boolean){
+ const text=notification?content:Array.isArray(content)&&content.length===1&&content[0]?.type==="text"?content[0].text:undefined;
+ if(typeof text!=="string"||text.length>reportLimit*8)return;
+ if(notification){
+  const end="\n</system-notice>";
+  if(!text.startsWith("<system-notice>\n")||!text.endsWith(end))return;
+  const body=text.slice(0,-end.length);
+  if(jobs.length===1){
+  const prefix="<system-notice>\nBackground job "+jobs[0].jobId+" has completed.\nResume your work using the result below.\n";
+  if(body.startsWith(prefix))return [body.slice(prefix.length)];
+  return;
+  }
+  const parts=body.split("\n── Job ",jobs.length+2);
+  if(parts.length!==jobs.length+1||parts[0]!=="<system-notice>\n"+jobs.length+" background jobs have completed. Resume your work using the results below.\n")return;
+  return jobs.map((j,i)=>{
+  const block=parts[i+1],cut=block.indexOf("\n"),head=block.slice(0,cut);
+  if(cut>0&&head.startsWith(j.jobId+" ")&&/^(?:\([^\r\n]*\) )?──$/.test(head.slice(String(j.jobId).length+1)))return block.slice(cut+1);
+  });
+ }
+ const parts=text.split(/\n### (?=[^ \n]+ \[(?:bash|task|eval|extension)\] — )/,jobs.length+2);
+ if(parts.length!==jobs.length+1||!parts[0].endsWith("## Completed ("+jobs.length+")\n"))return;
+ return jobs.map((j,i)=>{
+  const block=parts[i+1],body=j.resultText;
+  if(typeof body!=="string"||body.length>reportLimit*3||
+  !block.startsWith(j.id+" [task] — completed\n"))return;
+  const wrap="\n```\n"+body+"\n```";
+  const start=block.indexOf(wrap);
+  if(start<0||start!==block.lastIndexOf(wrap))return;
+  const label=block.slice(0,start);
+  if(label.indexOf("\nDelivery:")!==label.lastIndexOf("\nDelivery:")||label.includes("\nDelivery: already delivered")||
+  !/\nDelivery: [^\n]+$/.test(label))return;
+  return body;
+ });
+}
+function answerMatches(text:unknown,id:string,hash:string){
+ if(typeof text!=="string"||text.length>reportLimit*3)return false;
+ const prefix='<task-result id="'+id+'" ',open="\n<output>\n",end="\n</output>\n";
+ const start=text.indexOf("<task-result "),body=text.indexOf(open),stop=text.indexOf(end);
+ if(start!==0||start!==text.lastIndexOf("<task-result ")||!text.startsWith(prefix,start)||
+  body<=start||body!==text.lastIndexOf(open)||
+  stop<=body||stop!==text.lastIndexOf(end)||text.indexOf("</task-result>")<stop+end.length||
+  text.indexOf("</task-result>")!==text.lastIndexOf("</task-result>"))return false;
+ const header=text.slice(start,body);
+ return /^[^\r\n<>]*>$/.test(header.slice(1))&&header.includes(' status="completed"')&&
+  readDigest(text.slice(body+open.length,stop))===hash;
+}
 type JobSource="async"|"wait"|"cancel"|"bash"|"proc";
 type JobState="completed"|"failed"|"cancelled";
 type JobContext=Pick<ExtensionContext,"sessionManager">&Partial<Pick<ExtensionContext,"getAsyncJobSnapshot">>;
 type AgentStream={
  parallel:(count:number)=>void;owns:(ctx:ExtensionContext)=>boolean;sampleFollow:()=>void;
- advisor:Observation;
+ advisor:Observation;handoff:(message:WorkerReply,ctx:ExtensionContext)=>{content:WorkerReply["content"]}|undefined;
  handlers:Record<string,Observation>;identify:(ctx:ExtensionContext)=>void;close:(status:CaptureStatus,incomplete?:boolean)=>void;
  journal:(ctx:ExtensionContext,baseline?:boolean)=>void;pollIdle:()=>void;pollRanks:()=>void;
  discard:()=>void;recent:string[];readonly agentId?:string;readonly agentKind?:string;readonly run?:RunRef;readonly sid?:string;
@@ -48,7 +99,7 @@ type Limits={system:number;input:number;output:number;args:number;result:number}
 type ClientConfig={
  schema:2;revision:string;identity:{user:string;device:string};project:string;validationProject:string;
  caps:Limits;retentionDays:number;budgets:{dailyUSD:number;monthlyUSD:number};
- phoenixOrigin:string;phoenixProjects?:Record<string,string>;promptVersion?:string;spotlightContent?:boolean;advisorUsage?:boolean;
+ phoenixOrigin:string;phoenixProjects?:Record<string,string>;promptVersion?:string;spotlightContent?:boolean;advisorUsage?:boolean;delegatedAnswerHandoff?:boolean;
 };
 type Installation={windows:boolean;instance:string;settingsFile:string;home:string;controlDir?:string};
 type Settings=Installation & {
@@ -73,8 +124,8 @@ export function parseSettings(source:string):ClientConfig {
  must(Buffer.byteLength(source)<=65536);
  const cfg:ClientConfig=JSON.parse(source.replace(/^\uFEFF/,""));
  shape(cfg,["schema","revision","identity","project","validationProject","caps","retentionDays","budgets","phoenixOrigin"],
-  ["promptVersion","phoenixProjects","spotlightContent","advisorUsage"]);
- for(const key of ["spotlightContent","advisorUsage"] as const){
+  ["promptVersion","phoenixProjects","spotlightContent","advisorUsage","delegatedAnswerHandoff"]);
+ for(const key of ["spotlightContent","advisorUsage","delegatedAnswerHandoff"] as const){
   if(cfg[key]===undefined)cfg[key]=true;
   else must(typeof cfg[key]==="boolean");
  }
@@ -200,16 +251,110 @@ function toolId(value:unknown){
  const parts=value.split("|");
  if(parts.length<=2&&parts.every(part=>hostId(part)))return value;
 }
+type WorkerReply=Extract<ExtensionEvent,{type:"assistant_message"}>["message"];
+type ReportMark={timestamp:number;hash:string;manager:WeakRef<JobContext["sessionManager"]>};
+type HandoffPlan={status:"preserved"|"already_present"|"disabled"|"over_limit";prior:string;timestamp:number;hash:string;offset:number};
+const reportLimit=32768;
+function plainReport(m:Record<string,unknown>){
+ if(m.role!=="assistant"||m.stopReason!=="stop"||!Array.isArray(m.content)||m.content.length>32)return;
+ let text:string|undefined;
+ for(const block of m.content){
+  if(block?.type==="thinking")continue;
+  if(block?.type!=="text"||text!==undefined||typeof block.text!=="string")return;
+  text=block.text;
+ }
+ if(!text||text.length>reportLimit||!text.trim()||/^\s*(?:[\[{]|\x60{3}(?:json|yaml)\b)/i.test(text))return;
+ return text;
+}
+function bashId(job:Record<string,unknown>,owner:string|undefined){
+ if(job.ownerId!==undefined&&job.ownerId!==owner)return;
+ const id=hostId(job.jobId);
+ if(id&&job.type==="bash"&&(job.id===undefined||job.id===id))return id;
+}
+function containsReport(text:string,prior:string){
+ const word=/[\p{L}\p{N}_]/u;
+ for(let i=text.indexOf(prior);i>=0;i=text.indexOf(prior,i+1)){
+  const end=i+prior.length;
+  if(i&&word.test(text[i-1])&&word.test(prior[0]))continue;
+  if(end<text.length&&word.test(text[end])&&word.test(prior[prior.length-1]))continue;
+  return true;
+ }
+ return false;
+}
+function earlierReport(manager:JobContext["sessionManager"],previous:ReportMark,owner:string){
+ if(manager!==previous.manager.deref())return;
+ let id=hostId(manager.getLeafId()),prior:{id:string;text:string}|undefined;
+ const jobs=new Map<string,{status:string;call?:string}>();
+ for(let i=0;id&&i<48;i++){
+  const e=manager.getEntry(id);
+  if(!e||e.id!==id)return;
+  id=hostId(e.parentId);
+  if(e.type==="model_usage"||e.type==="custom"&&["spotlight:shape","spotlight:find"].includes(e.customType))continue;
+  if(e.type==="custom_message"&&e.customType==="async-result"&&!prior&&!jobs.size){
+  const batch=objectFields(e.details).jobs;
+  if(!Array.isArray(batch)||!batch.length||batch.length>8)return;
+  for(const row of batch){
+  const key=bashId(objectFields(row),owner);
+  if(!key||jobs.has(key)||(row.status!=="completed"&&row.status!=="failed"))return;
+  jobs.set(key,{status:row.status});
+  }
+  continue;
+  }
+  if(!jobs.size)return;
+  if(e.type==="custom"&&e.customType==="job_result"){
+  const data=objectFields(e.data),result=objectFields(data.result),job=objectFields(objectFields(result.details).async);
+  const match=jobs.get(bashId(job,owner)??""),call=toolId(data.toolCallId);
+  if(!match||match.call||!call||data.toolName!=="bash"||job.state!==match.status||!Array.isArray(result.content))return;
+  match.call=call;
+  continue;
+  }
+  if(e.type!=="message")return;
+  const m=e.message;
+  if(!prior){
+  const text=plainReport(objectFields(m));
+  if(!text||m.timestamp!==previous.timestamp||readDigest(text)!==previous.hash)return;
+  prior={id:e.id,text};
+  continue;
+  }
+  if(m.role!=="toolResult"||m.toolName!=="bash"||m.isError)return;
+  const job=objectFields(objectFields(m.details).async),key=bashId(job,owner);
+  const call=key&&jobs.get(key)?.call;
+  if(!key||!call||call!==m.toolCallId||job.state!=="running")return;
+  jobs.delete(key);
+  if(!jobs.size)return prior;
+ }
+}
 function attributesForIds(ids:Record<string,string|undefined>):Attr{
  const result:Attr={};
  for(const [key,value] of Object.entries(ids))if(value!==undefined)result[key]=value;
  return result;
 }
 const nonzeroExit=(code:unknown):code is number=>typeof code==="number"&&Number.isSafeInteger(code)&&code>0&&code<=255;
+function foregroundFailure(raw:unknown){
+ const d=objectFields(raw),code=d.exitCode,j=objectFields(d.async);
+ const evidence=(bucket:string,cause="unknown")=>({"omp.bash.evidence":bucket,"omp.tool.failure_cause":cause});
+ if(raw!=null&&(typeof raw!=="object"||Array.isArray(raw)))return evidence("unsupported");
+ if(!Object.keys(d).length)return evidence("missing","missing_details");
+ if(code!==undefined&&code!==0&&!nonzeroExit(code)||
+  d.timedOut!==undefined&&typeof d.timedOut!=="boolean"||
+  d.timeoutDisabled!==undefined&&typeof d.timeoutDisabled!=="boolean"||
+  d.async!==undefined&&(j.type!=="bash"||typeof j.state!=="string"||!["completed","failed","running","cancelled"].includes(j.state)))
+  return evidence("unsupported");
+ const cancelled=j.state==="cancelled",timeout=d.timedOut===true;
+ if(j.state==="running"||j.state==="completed"||timeout&&d.timeoutDisabled===true||cancelled&&(timeout||nonzeroExit(code)))
+  return evidence("contradictory");
+ if(timeout||nonzeroExit(code)||cancelled)return evidence("reported",timeout?"timeout":cancelled?"cancelled":"nonzero_exit");
+ return evidence(["exitCode","timedOut","async","wallTimeMs","wallTimeNoticeEmitted","timeoutSeconds","timeoutDisabled",
+  "requestedTimeoutSeconds","meta","service","trace","outputIncomplete","backgroundJobs","spotlight"].some(k=>k in d)?
+  "insufficient":"unsupported");
+}
 const priceEvidence=(value:unknown)=>num(value)===undefined?"missing":value===0?"ambiguous_zero":"positive";
-const journalKinds:Record<string,true>={model_usage:true,"spotlight:shape":true,"spotlight:find":true,"shake-delta-v1":true,"async-result":true,
+const journalKinds:Record<string,true>={model_usage:true,"spotlight:shape":true,"spotlight:find":true,"shake-delta-v1":true,
  tool_approval_requested:true,tool_approval_resolved:true,model_change:true,thinking_level_change:true};
 const rawCut=(sp:Record<string,unknown>)=>sp.tool==="read"&&Array.isArray(sp.steps)&&sp.steps.length===1&&sp.steps[0]==="raw-truncated";
+function inputBand(n:number|undefined){
+ return n===undefined||!Number.isSafeInteger(n)?"unknown":n<=1024?"small":n<=4096?"medium":n<=16384?"large":"very_large";
+}
 function spotlightResult(sp:Record<string,unknown>){
  const plain=num(sp.plainTokens),out=num(sp.outTokens);
  if(plain===undefined||out===undefined)return;
@@ -641,12 +786,22 @@ function columnNotice(name:string,details:Record<string,unknown>,sp:Record<strin
  if(visible.slice(size)==="\n\n["+prefix+notice+"]")return page?"paging_columns":"columns";
 }
 const readDigest=(s:string)=>createHash("sha256").update(s,"utf16le").digest("hex");
-function readProof(text:string){
+function normalizeBreaks(text:string){
+ let i=text.length;
+ while(i&&(text[i-1]==="\r"||text[i-1]==="\n"))i--;
+ return text.slice(0,i).replaceAll("\r\n","\n");
+}
+function readProof(text:string,expected?:number){
  if(!text||text.length>262144)return;
  let end=text.length;
  while(end&&(text[end-1]==="\r"||text[end-1]==="\n"))end--;
  const final=end<text.length,body=text.slice(0,end),crlf=body.includes("\r\n");
- return {units:text.length,exact:readDigest(text),
+ const prefix=new Map<number,string>();
+ for(const loss of [1,2,5,8,16,32])if(loss<text.length)prefix.set(text.length-loss,readDigest(text.slice(0,-loss)));
+ if(expected&&Number.isSafeInteger(expected)&&expected<text.length){
+  for(const loss of [2,5])if(expected>loss)prefix.set(expected-loss,readDigest(text.slice(0,expected-loss)));
+ }
+ return {units:text.length,exact:readDigest(text),normalized:readDigest(normalizeBreaks(text)),prefix,
   breaks:final?readDigest(body):undefined,lf:crlf?readDigest(text.replaceAll("\r\n","\n")):undefined,
   both:final&&crlf?readDigest(body.replaceAll("\r\n","\n")):undefined};
 }
@@ -671,6 +826,37 @@ function shortRead(sp:Record<string,unknown>,details:Record<string,unknown>,visi
  if(Buffer.byteLength(visible)===expected)return "utf8_length_match";
  return result?.exact===key?"already_short":"unknown_short";
 }
+function differenceBand(n:number){
+ const size=Math.abs(n);
+ return size===0?"0":size===1?"1":size<=5?"2-5":size<=32?"6-32":size<=128?"33-128":size<=512?"129-512":"over_512";
+}
+function deliveryEvidence(a:Attr,sp:Record<string,unknown>,visible:string,proof:ReadProof,raw?:string,notice?:string){
+ const expected=num(sp.holdout===true||sp.gated===true?sp.plainChars:sp.outChars);
+ if(raw!==undefined)a["omp.spotlight.source_units"]=raw.length;
+ a["omp.spotlight.delivery_units"]=visible.length;
+ const measured=expected!==undefined&&Number.isSafeInteger(expected);
+ if(measured){
+  a["omp.spotlight.delivery_delta"]=visible.length-expected;
+  a["omp.spotlight.delivery_band"]=differenceBand(visible.length-expected);
+ }
+ const key=proof&&visible.length<=262144?readDigest(visible):undefined;
+ const changed=proof&&key!==proof.exact;
+ const footer=!!notice&&(!changed||proof?.units===expected&&measured&&readDigest(visible.slice(0,expected))===proof.exact);
+ let change="unobserved";
+ if(proof){
+  a["omp.spotlight.result_units"]=proof.units;
+  a["omp.spotlight.result_delta"]=visible.length-proof.units;
+  if(changed){
+  const cleaned=visible.length<=262144?readDigest(normalizeBreaks(visible)):undefined;
+  change=cleaned&&cleaned===proof.normalized?"line_endings":
+  key&&key===proof.prefix.get(visible.length)?"truncation":"unexplained";
+  }else if(measured)change=visible.length===expected?"matched":"unexplained";
+ }else if(measured&&visible.length!==expected)change="unexplained";
+ if(footer)change=notice==="shell_busy"||notice==="shell_reset"||notice==="running_deadline"?"candidate_footer":"verified_footer";
+ a["omp.spotlight.delivery_change"]=change;
+ a["omp.spotlight.delivery_stage"]=proof?changed?"after_result":"at_result":"unobserved";
+ return !changed||footer;
+}
 function captureQuality(a:Attr,bufferFull=false,diagnostic?:string):Attr{
  const outcome=a["omp.spotlight.outcome"],held=outcome==="held_out";
  if(!held&&outcome!=="applied")return {};
@@ -692,16 +878,21 @@ function captureQuality(a:Attr,bufferFull=false,diagnostic?:string):Attr{
  if(original==="length_mismatch"&&a["omp.spotlight.source_notice"]==="conflict")original="ok_conflict";
  const recognized=notice==="shell_busy"||notice==="shell_reset"||notice==="running_deadline";
  if(delivery==="length_mismatch"&&notice&&!recognized)delivery="ok_"+notice;
+ if(delivery.startsWith("ok")&&a["omp.spotlight.delivery_stage"]==="after_result"&&
+  a["omp.spotlight.delivery_change"]!=="verified_footer")delivery="content_mismatch";
  let candidate=held?status("omp.spotlight.candidate","outChars","omp.spotlight.candidate_missing_reason"):"not_applicable";
  if(candidate==="ok"&&a["omp.spotlight.candidate_source"]==="raw_reconstructed")candidate="reconstructed";
  const full=original.startsWith("ok")&&delivery.startsWith("ok")&&(!held||candidate==="ok"||candidate==="reconstructed");
- const missing=(v:string)=>v!=="length_mismatch"&&!v.startsWith("ok")&&v!=="reconstructed"&&v!=="not_applicable";
+ const missing=(v:string)=>v!=="content_mismatch"&&v!=="length_mismatch"&&!v.startsWith("ok")&&v!=="reconstructed"&&v!=="not_applicable";
  const parts=[original,delivery,candidate];
  const textStatus=bufferFull?"buffer_full":parts.includes("clipped")?"clipped":parts.some(missing)?"missing":"present";
  const expected=num(a[held?"omp.spotlight.plainChars":"omp.spotlight.outChars"]);
  const difference=delivery==="length_mismatch"&&expected!==undefined?String(a["output.value"]).length>expected?"extra":"short":undefined;
  return {"omp.spotlight.capture":full?"full":"incomplete","omp.spotlight.original_status":original,
   "omp.spotlight.text_status":textStatus,
+  ...attributesForIds({"omp.spotlight.delivery_stage":label(a["omp.spotlight.delivery_stage"]),
+  "omp.spotlight.delivery_change":delivery==="clipped"?"clipped":label(a["omp.spotlight.delivery_change"]),
+  "omp.spotlight.delivery_band":label(a["omp.spotlight.delivery_band"])}),
   "omp.spotlight.notice_status":recognized?"recognized":notice?"verified":delivery==="length_mismatch"?"unrecognized":"none",
   ...attributesForIds({"omp.spotlight.delivery_difference":difference,"omp.spotlight.delivery_notice":typeof notice==="string"?notice:undefined,
   "omp.spotlight.delivery_diagnostic":difference==="short"?diagnostic:undefined}),
@@ -963,7 +1154,7 @@ function localUsage(cfg:Settings, append?:UsageEvent, createExport=false, mainte
   return {rows:[],write:"cleanup failed"};
  }
 }
-const disabled="Observability disabled. To opt in, configure observability/connection.json and settings.json in the active agent directory and restart OMP. Full capture includes prompts, replies, paths, tool data, Spotlight originals and advisor usage.";
+const disabled="Observability disabled. To opt in, configure observability/connection.json and settings.json in the active agent directory and restart OMP. Full capture includes prompts, replies, paths, tool data, Spotlight originals and advisor usage. After background Bash, saved task replies can include the earlier answer unless delegatedAnswerHandoff is false.";
 function inactive(pi:ExtensionAPI,message:string){
  pi.registerCommand("otel",{description:message,handler:async(_args,ctx)=>ctx.ui.notify(message,"warning")});
 }
@@ -1410,6 +1601,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   generation++;enabled=false;token="";reasonOff=why;
   discard();indicator();
  }
+ const repairEnabled=()=>!!cfg.config&&cfg.config.delegatedAnswerHandoff!==false;
  async function enable(ctx:ExtensionContext){
   notifyUI=ctx.ui;
   if(active()||paused||closed)return;
@@ -1427,7 +1619,8 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   if(!active())return;
   primary.journal(ctx,true);
   indicator();maintain(true);
-  if(ctx.hasUI)ctx.ui.notify("OTel "+version+" • full capture active • "+project+" • /otel off to pause","info");
+  if(ctx.hasUI)ctx.ui.notify("OTel "+version+" • full capture active • "+project+
+  (repairEnabled()?" • saved task replies can include an earlier answer after background Bash":"")+" • /otel off to pause","info");
   }catch{
   if(rev!==generation)return;
   stop("check connection and TLS settings");
@@ -1460,6 +1653,93 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
  let run:Span|undefined,turn:Span|undefined,llm:Span|undefined,compact:Span|undefined,retry:Span|undefined;
  let prompt="",system="",fallbackApplied=false;
  let trigger="unreported",input="",inputSource="",inputUnits=0,turnStop:StopLabel|undefined,terminalHttp:number|undefined;
+ let previousReport:ReportMark|undefined,handoffPlan:HandoffPlan|undefined;
+ let parentAnswers:AnswerInbox|undefined;
+ const taskLaunches=new Map<string,TaskLaunch>();
+ function answerReceipt(status:AnswerStatus){
+  if(!run)return;
+  const receipt=start("delegation.receipt","CHAIN",run),a={"omp.handoff.receipt":status};
+  if(status==="unconfirmed"||status==="cancelled")receipt.status={code:0};
+  finish(receipt,a);
+  recordMetrics({"omp.delegation.answer_receipts":1},receipt.startTimeUnixNano,a,run.traceId);
+ }
+ function closeAnswers(){
+  const inbox=runRef?.answers;
+  if(inbox){
+  inbox.closed=true;
+  for(const _ of inbox.pending)answerReceipt("unconfirmed");
+  inbox.pending.clear();
+  }
+  taskLaunches.clear();parentAnswers=undefined;
+ }
+ function observeAnswers(raw:Record<string,unknown>,notification:boolean){
+  const inbox=runRef?.answers;
+  if(!inbox||inbox.closed)return;
+  const frame=raw.type==="custom"&&raw.customType==="job_result";
+  if(!notification&&!frame&&raw.type!=="message")return;
+  const m=frame?objectFields(raw.data):notification?raw:objectFields(raw.message);
+  const details=objectFields((frame?objectFields(m.result):m).details);
+  if(!notification&&m.toolName==="task"){
+  const job=objectFields(details.async),id=hostId(job.jobId),call=toolId(m.toolCallId);
+  if(!id||job.type!=="task"||!call)return;
+  const key=digest(id),old=taskLaunches.get(key);
+  if(frame){
+  if(old)old.state=old.call===call&&old.state==="running"&&(job.state==="completed"||job.state==="cancelled")?
+  job.state:"ambiguous";
+  }else if(m.role==="toolResult"&&m.isError===false&&job.state==="running"){
+  const progress=details.progress;
+  if(old)old.state="ambiguous";
+  else if(taskLaunches.size<128&&Array.isArray(progress)&&progress.length===1&&progress[0]?.id===id)
+  taskLaunches.set(key,{call,state:"running"});
+  }
+  return;
+  }
+  if(!inbox.pending.size||!notification&&(m.role!=="toolResult"||m.toolName!=="wait"||m.isError!==false||
+  !toolId(m.toolCallId)||details.op!=="wait"))return;
+  const jobs=details.jobs;
+  if(frame||!Array.isArray(jobs)||!jobs.length||jobs.length>32)return;
+  const records=jobs.map(objectFields),ids=records.map(j=>hostId(notification?j.jobId:j.id));
+  if(ids.some(id=>!id)||new Set(ids).size!==ids.length)return;
+  const terminal=notification?records:records.filter(j=>j.status!=="running");
+  const stamp=typeof raw.timestamp==="string"?Date.parse(raw.timestamp):undefined;
+  if(stamp===undefined||!Number.isFinite(stamp)||stamp>Date.now())return;
+  const bodies=answerBodies(m.content,terminal,notification);
+  for(const [index,j] of terminal.entries()){
+  const id=hostId(notification?j.jobId:j.id);
+  if(!id||j.type!=="task"||(notification?j.agentId:j.agentUrlId)!==id||
+  j.status!=="completed"&&j.status!=="cancelled")continue;
+  const key=digest(id),launch=taskLaunches.get(key);
+  if(!launch||launch.state!==j.status)continue;
+  const matches=Array.from(inbox.pending).filter(p=>p.owner===key);
+  if(matches.length!==1)continue;
+  const proof=matches[0],settled=num(j.settledAtMs);
+  if(stamp<proof.at||j.settledAtMs!==undefined&&(settled===undefined||settled<proof.at||settled>stamp))continue;
+  if(j.status==="completed"&&!answerMatches(bodies?.[index],id,proof.hash))continue;
+  inbox.pending.delete(proof);launch.state="ambiguous";
+  answerReceipt(j.status==="cancelled"?"cancelled":notification?"notification":"wait");
+  }
+ }
+ function handoff(m:WorkerReply,ctx:ExtensionContext){
+  if(!run||!previousReport||!sid||!cfg.config||agentKind!=="sub"||!agentId||agentId==="advisor"||
+  !parentAgentId||!agentDepth||ctx.agent?.depth!==agentDepth||hostId(ctx.agent?.name)!==agentName||!parentRef||
+  ctx.sessionManager!==currentManager?.deref()||!owns(ctx)||!Number.isSafeInteger(m.timestamp)||
+  m.timestamp<previousReport.timestamp)return;
+  const text=plainReport(objectFields(m));
+  if(!text)return;
+  const header=ctx.sessionManager.getHeader?.();
+  if(header?.forkTrigger!=="task"||header.parentSession!==parentRef)return;
+  const activeTools=pi.getActiveTools();
+  if(!activeTools.includes("bash")||activeTools.includes("yield"))return;
+  const prior=earlierReport(ctx.sessionManager,previousReport,agentId);
+  if(!prior)return;
+  const prefix="Earlier answer before the background Bash result\n\n"+prior.text+"\n\nFollow-up after the background Bash result\n\n";
+  const status=!repairEnabled()?"disabled":
+  containsReport(text,prior.text.trim())?"already_present":
+  prefix.length+text.length>Math.min(reportLimit,cfg.caps.output)?"over_limit":"preserved";
+  const offset=status==="preserved"?prefix.length:0,final=offset?prefix+text:text;
+  handoffPlan={status,prior:prior.id,timestamp:m.timestamp,hash:readDigest(final),offset};
+  if(offset)return {content:m.content.map(b=>b.type==="text"?{...b,text:final}:b)};
+ }
  function requestTiming(s:Span,a:Attr,completedAt?:number,duration?:number,timestamp?:number){
   const observed=Date.now();
   const floor=Number(BigInt((turn??run!).startTimeUnixNano)/1000000n);
@@ -1505,7 +1785,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   }
  }
  let requestedModel:string|undefined,requestId:string|undefined,httpStatus:number|undefined,lastRequest:UsageEvent|undefined;
- type RankEvidence={status?:"scored"|"failed"|"zero_calls"|"unknown"};
+ type RankEvidence={status?:"scored"|"failed"|"zero_calls"|"unknown";calls?:number;ms?:number};
  type ReadObservation={ordinal:number;batch?:string;bounds?:Bounds;raw?:boolean;delivered?:number;plain?:number};
  const toolParents=new Map<string,string>(),tools=new Map<string,{span:Span;read:ReadObservation;name:unknown;path?:string;rawTarget?:RawTarget;proof?:ReadProof;rank:RankEvidence}>();
  let headersAt:number|undefined,requestAt:number|undefined,lastSystem:string|undefined,systemChanged:boolean|undefined;
@@ -1521,7 +1801,10 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   const cut=cuts.get(rank);
   if(!cut)return;
   cuts.delete(rank);
+  const grep=cut.dims["gen_ai.tool.name"]==="grep";
   recordMetrics({"omp.spotlight.attributed.results":1,"omp.spotlight.attributed.plain_tokens":cut.plain,
+  "omp.spotlight.attributed.rank_calls":grep?rank.calls:undefined,
+  "omp.spotlight.attributed.rank_ms":grep&&rank.calls?rank.ms:undefined,
   "omp.spotlight.attributed.delivered_tokens":cut.delivered},cut.start,
   {...cut.dims,"omp.spotlight.scoring":rank.status??"unknown"},cut.trace);
  }
@@ -1530,7 +1813,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
  type Retired="expired"|"capacity"|"ambiguous"|"cancelled"|"unconfirmed"|"resolved";
  const launches=new Map<string,Launch>(),retired=new Map<string,Retired>();
  let handoffs=new Set<Ticket>(),parentJobs:Set<Ticket>|undefined;
- type PendingJob=Launch&{call:string;fenced:boolean;lane:LaneIdentity;ticket?:Ticket;box?:Set<Ticket>};
+ type PendingJob=Launch&{call:string;fenced:boolean;lane:LaneIdentity;ticket?:Ticket;box?:Set<Ticket>;failure?:FailureEvidence|null};
  function snapshot(ctx:JobContext){
   try{return ctx.getAsyncJobSnapshot?.();}catch{return;}
  }
@@ -1541,20 +1824,63 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   openJobs=pendingJobs.size;
   recordMetrics({"omp.bash.background_open":openJobs},now());
  }
- function endJob(outcome:string,item?:PendingJob,source?:JobSource){
+ function jobFrame(raw:Record<string,unknown>,manager:JobContext["sessionManager"]){
+  const data=objectFields(raw.data),result=objectFields(data.result);
+  const details=objectFields(result.details),job=objectFields(details.async);
+  const id=bashId(job,agentId),call=toolId(data.toolCallId),at=isoTime(raw.timestamp);
+  if(!id||!call||!hostId(raw.id)||data.toolName!=="bash"||job.state!=="failed"||
+  !Array.isArray(result.content)||!Number.isFinite(at)||at>Date.now())return;
+  const item=pendingJobs.get(digest(id));
+  if(!item||item.session!==sid||item.manager.deref()!==manager||item.call!==call||at<item.at||item.fenced)return;
+  const key="frame:"+raw.id;
+  if(journalSeen.has(key))return;
+  journalSeen.add(key);
+  const timedOut=typeof details.timedOut==="boolean"?details.timedOut:undefined;
+  const exitCode=nonzeroExit(details.exitCode)?details.exitCode:undefined;
+  const limit=num(details.timeoutSeconds);
+  const timeoutSeconds=timedOut&&limit&&Number.isSafeInteger(limit)?limit:undefined;
+  const holder=item.ticket??item;
+  const prior=holder.failure;
+  if(prior===null||prior&&(prior.timedOut!==timedOut||prior.exitCode!==exitCode||prior.timeoutSeconds!==timeoutSeconds)){
+  holder.failure=null;
+  }else holder.failure={timedOut,exitCode,timeoutSeconds};
+ }
+ function jobFailure(j:Record<string,unknown>,frame?:FailureEvidence|null){
+  const direct=nonzeroExit(j.exitCode)?j.exitCode:undefined;
+  if(j.timedOut===true||direct)
+  return {cause:j.timedOut===true?"timeout":"nonzero_exit",source:"delivery",exitCode:direct};
+  if(frame===null||frame?.timedOut&&(j.timedOut!==undefined||j.exitCode!==undefined)||frame?.exitCode&&j.exitCode!==undefined)
+  return {cause:"unknown",source:"conflict"};
+  if(frame?.timedOut)return {cause:"timeout",source:"job_result",timeoutSeconds:frame.timeoutSeconds};
+  if(frame?.exitCode)return {cause:"nonzero_exit",source:"job_result",exitCode:frame.exitCode};
+  return {cause:"unknown",source:"unavailable"};
+ }
+ function reportDelivery(group:string,count:number,at:number,trace?:string){
+  const failed=group!=="completed"&&group!=="cancelled";
+  recordMetrics({"omp.bash.background_results":count},Number.isFinite(at)?String(BigInt(at)*1000000n):now(),
+  {"omp.job.outcome":failed?"failed":group,...(failed?{"omp.tool.failure_cause":group}:{})},trace);
+ }
+ function endJob(outcome:string,item?:PendingJob,source?:JobSource,cause?:string){
   if(item){
+  const receipt=item.ticket?.result;
+  if(receipt?.notify){
+  receipt.notify=false;
+  reportDelivery(cause??"unknown",1,receipt.at,item.traceId);
+  }
   pendingJobs.delete(item.job);
   if(item.ticket)item.box?.delete(item.ticket);
   if(outcome==="cancelled"&&launches.get(item.call)===item)retire(item.call,"cancelled");
   }
   recordMetrics({[source?"omp.bash.background_terminal":"omp.bash.background_unresolved"]:1},
-  item?String(BigInt(item.at)*1000000n):now(),{"omp.job.outcome":outcome,...(source?{"omp.job.source":source}:{})},item?.traceId);
+  item?String(BigInt(item.at)*1000000n):now(),{"omp.job.outcome":outcome,...(source?{"omp.job.source":source}:{}),
+  ...(cause?{"omp.tool.failure_cause":cause}:{})},item?.traceId);
  }
  function settleJob(item:PendingJob,outcome:JobState,source:JobSource,j:Record<string,unknown>,at:number,handoff=false){
   const settled=num(j.settledAtMs),duration=num(j.durationMs);
   const hasTime=settled!==undefined&&Number.isSafeInteger(settled);
   if(hasTime&&settled<item.at)return;
-  endJob(outcome,item,source);
+  const failure=outcome==="failed"?jobFailure(j,(item.ticket??item).failure):undefined;
+  endJob(outcome,item,source,failure?.cause);
   const s=newSpan(item.lane,"bash.background.outcome","CHAIN",item);
   const observed=Date.now();
   const journal=at>=item.at&&at<=observed;
@@ -1566,12 +1892,14 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   if(handoff)a["omp.job.handoff"]=true;
   if(duration!==undefined&&Number.isSafeInteger(duration))a["omp.job.duration_ms"]=duration;
   if(outcome==="cancelled")s.status={code:0};
-  if(outcome==="failed"){
-  const code=j.exitCode;
-  a["omp.tool.failure_cause"]=j.timedOut===true?"timeout":nonzeroExit(code)?"nonzero_exit":"unknown";
-  if(nonzeroExit(code))a["omp.tool.exit_code"]=code;
+  if(failure){
+  a["omp.tool.failure_cause"]=failure.cause;
+  a["omp.job.failure_source"]=failure.source;
+  if(failure.exitCode!==undefined)a["omp.tool.exit_code"]=failure.exitCode;
+  if(failure.timeoutSeconds!==undefined)a["omp.job.timeout_seconds"]=failure.timeoutSeconds;
   }
   finish(s,a,outcome==="failed");
+  return failure?.cause;
  }
  function retire(call:string,reason:Retired){
   launches.delete(call);
@@ -1629,11 +1957,12 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   const key="job:"+raw.id;
   if(journalSeen.has(key))return;
   journalSeen.add(key);
-  if(baseline||!pendingJobs.size&&!handoffs.size)return;
+  if(baseline||!delivery&&!pendingJobs.size&&!handoffs.size)return;
   const at=isoTime(raw.timestamp);
   function see(value:unknown,source:JobSource){
   const j=objectFields(value),id=hostId(j.jobId??j.id);
-  if(!id||j.type!==undefined&&j.type!=="bash"||j.id!==undefined&&j.jobId!==undefined&&j.id!==j.jobId)return;
+  if(!id||j.type!==undefined&&j.type!=="bash"||j.id!==undefined&&j.jobId!==undefined&&j.id!==j.jobId||
+  j.ownerId!==undefined&&j.ownerId!==agentId)return;
   const hash=digest(id),item=pendingJobs.get(hash),status=source==="bash"?j.state:j.status;
   if(item&&(item.manager.deref()!==currentManager?.deref()||item.session!==sid||at<item.at))return;
   if(source==="bash"){
@@ -1643,7 +1972,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   if(item?.fenced||status!=="completed"&&status!=="failed"&&status!=="cancelled")return;
   const matches=Array.from(handoffs).filter(t=>t.hash===hash);
   if(item){
-  if(!matches.length||source==="bash")settleJob(item,status,source,j,at);
+  if(!matches.length||source==="bash")return settleJob(item,status,source,j,at);
   return;
   }
   if(matches.length!==1||!agentId||j.type!=="bash"||!Number.isFinite(at))return;
@@ -1654,11 +1983,25 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   if(native?.startTime!==ticket.stamp||end===undefined||!Number.isSafeInteger(end)||end<ticket.at||end>at||
   at>Date.now()||j.durationMs!==end-ticket.stamp||j.settledAtMs!==undefined&&j.settledAtMs!==end)return;
   ticket.result={state:status,source,at,settledAtMs:end,durationMs:end-ticket.stamp,
-  timedOut:j.timedOut===true,exitCode:nonzeroExit(j.exitCode)?j.exitCode:undefined};
+  timedOut:j.timedOut===undefined||typeof j.timedOut==="boolean"?j.timedOut:null,
+  exitCode:j.exitCode===undefined||j.exitCode===0||nonzeroExit(j.exitCode)?j.exitCode:null};
+  if(status==="failed"&&delivery){
+  ticket.result.notify=true;
+  return "deferred";
+  }
   }
   if(name==="bash")see(d.async,"bash");
   if(asyncResult||name==="wait"||name==="cancel"){
-  if(Array.isArray(d.jobs))for(const job of d.jobs)see(job,asyncResult?"async":name==="wait"?"wait":"cancel");
+  const counts=new Map<string,number>();
+  if(Array.isArray(d.jobs))for(const job of d.jobs){
+  const cause=see(job,asyncResult?"async":name==="wait"?"wait":"cancel");
+  if(!delivery||cause==="deferred")continue;
+  const row=objectFields(job),status=row.status;
+  if(row.type!=="bash"||status!=="completed"&&status!=="failed"&&status!=="cancelled")continue;
+  const group=status==="failed"?cause??jobFailure(row).cause:status;
+  counts.set(group,(counts.get(group)??0)+1);
+  }
+  for(const [group,count] of counts)reportDelivery(group,count,at,run?.traceId);
   if(asyncResult)see(d,"async");
   }
   if(Array.isArray(proc.jobs))for(const job of proc.jobs)see(job,"proc");
@@ -1829,7 +2172,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
  function compareResult(ctx:ExtensionContext,parent:Span,sp:Record<string,unknown>,visible:string,
   shaped:NonNullable<ReturnType<typeof spotlightResult>>,name:string,details:Record<string,unknown>,path?:string,rawTarget?:RawTarget,failed=false,proof?:ReadProof){
   const dims={"gen_ai.tool.name":name,...shaped.dims};
-  let hidden:Set<string>|undefined,notice:string|undefined;
+  let hidden:Set<string>|undefined,notice:string|undefined,consistent=true;
   if(cfg.config?.spotlightContent===true){
   const original=objectFields(sp.original),held=shaped.outcome==="held_out"||shaped.outcome==="gated";
   const before=spotlightSpill(ctx,sid,original.url,spillSession);
@@ -1852,6 +2195,8 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   !spillSession?.parent||"reason" in comparisonOwner(ctx,sid,spillSession)?"unverified":taskRoute;
   Object.assign(a,shaped.span,dims,{"omp.spotlight.source":source,"omp.spotlight.delegation":delegation});
   notice=deliveryNotice(ctx.cwd,name,details,sp,visible,before.text,failed)??columnNotice(name,details,sp,visible,before.text);
+  consistent=deliveryEvidence(a,sp,visible,proof,raw,notice);
+  if(!consistent)notice=undefined;
   if(notice)a["omp.spotlight.delivery_notice"]=notice;
   if(name==="read"&&sp.tool===name&&conflictWindow(details,sp,before.text,visible))a["omp.spotlight.source_notice"]="conflict";
   if(!raw&&(held||shaped.outcome==="applied"))a["omp.spotlight.original_missing_reason"]=before.reason??"empty_artifact";
@@ -1878,7 +2223,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   "omp.agent.role":agentKind==="sub"?"sub":"main","omp.spotlight.source":source,
   "omp.spotlight.delegation":delegation},parent.traceId);
   }
-  return {hidden,notice};
+  return {hidden,notice,consistent};
  }
  function summarizeRun(s:Span,status:CaptureStatus,incomplete:boolean){
   if(status==="unknown"&&!stats.responses)return;
@@ -1981,23 +2326,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
  function observeEntry(kind:string,raw:Record<string,unknown>){
   const d=objectFields(raw.data),at=isoTime(raw.timestamp),started=Number.isFinite(at)?String(BigInt(at)*1000000n):now(),trace=run?.traceId;
   const emit=(values:Record<string,number|undefined>,dims:Attr)=>recordMetrics(values,started,dims,trace);
-  if(kind==="async-result"){
-  const jobs=objectFields(raw.details).jobs;
-  if(raw.type!=="custom_message"||!Array.isArray(jobs))return;
-  const counts={completed:0,cancelled:0,failed:0,nonzero:0};
-  for(const job of jobs){
-  const {type,status,exitCode}=objectFields(job);
-  if(type!=="bash")continue;
-  if(status==="completed"||status==="cancelled")counts[status]++;
-  else if(status==="failed")counts[nonzeroExit(exitCode)?"nonzero":"failed"]++;
-  }
-  for(const [key,n] of Object.entries(counts)){
-  if(!n)continue;
-  const outcome=key==="nonzero"?"failed":key;
-  emit({"omp.bash.background_results":n},{"omp.job.outcome":outcome,
-  ...(outcome==="failed"?{"omp.tool.failure_cause":key==="nonzero"?"nonzero_exit":"unknown"}:{})});
-  }
-  }else if(kind==="shake-delta-v1"){
+  if(kind==="shake-delta-v1"){
   if(raw.type!=="custom"||!Array.isArray(d.ops)||!Number.isSafeInteger(d.at))return;
   const m=objectFields(d.marker),method=m.method,trigger=m.trigger;
   const action=method==="shake"||method==="spotlight"?method:"unknown";
@@ -2056,8 +2385,11 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   if(call&&parent){
   if(job)retire(call,"resolved");
   rankParents.delete(call);
-  if(closed){closed.rank.status=scoring;attribute(closed.rank);}
-  else if(open)open.rank.status=scoring;
+  const rank=closed?.rank??open?.rank;
+  if(rank){
+  rank.status=scoring;rank.calls=calls;rank.ms=num(r.ms);
+  if(closed)attribute(rank);
+  }
   if(ad){
   ad.ranked=true;
   if(ad.span.endTimeUnixNano)completeAdvisor(call,ad);
@@ -2121,8 +2453,15 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   const tokens=num(u?.totalTokens),reasoningTokens=num(u?.reasoningTokens);
   const error=status==="error"&&typeof item.errorMessage==="string"?item.errorMessage.slice(0,512):"";
   const code=/^\s*(?:HTTP(?:\/\d(?:\.\d)?)?\s+)?([45]\d\d)(?=\s|:|$)/i.exec(error)?.[1];
-  const outcome=code==="429"?(/\bquota\b|insufficient_quota|quota_exceeded/i.test(error)?"quota":"rate_limited"):status;
-  const dims={"omp.usage.purpose":purpose,"gen_ai.provider.name":provider,"gen_ai.request.model":model,"omp.usage.outcome":outcome};
+  let limit:string|undefined;
+  if(code==="429"){
+  const quota=/\b(?:insufficient[_ -]quota|no (?:remaining )?quota|quota[_ -](?:exceeded|exhausted|depleted)|(?:exceeded|exhausted)(?: your| the)?(?: current)? quota)\b/i.test(error);
+  const throttle=/\b(?:rate[_ -]limit(?:ed|ing)?(?:[_ -]exceeded)?|throttl(?:e|ed|ing)|(?:requests?|tokens?) per (?:second|minute))\b/i.test(error);
+  limit=quota&&throttle?"conflict":quota?"quota":throttle?"throttle":"unspecified";
+  }
+  const outcome=code==="429"?(limit==="quota"?"quota":"rate_limited"):status;
+  const dims:Attr={"omp.usage.purpose":purpose,"gen_ai.provider.name":provider,"gen_ai.request.model":model,"omp.usage.outcome":outcome};
+  if(limit)dims["omp.usage.limit_reason"]=limit;
   const a:Attr={...dims,"omp.entry.id":id,"gen_ai.operation.name":item.judgment?"judgment":"chat","omp.stop_reason":stop,
   "llm.model_name":model,"llm.provider":provider,
   ...attributesForIds({"omp.entry.parent_id":hostId(item.parentId),"omp.model.role":label(item.role),"omp.api":label(item.api)})};
@@ -2292,13 +2631,19 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   if(sid&&manager.getSessionId()!==sid)return;
   currentManager=new WeakRef(manager);
   if(!ranksOnly||advisorPending){advisorPending=false;advisorUsage(manager,baseline);}
-  expireLaunches();
   const entries=manager.getEntries();
   const cursor=ranksOnly?rankCursor:ledgerCursor;
   if(cursor.offset>entries.length||entries[cursor.offset-1]?.id!==cursor.tail){
   cursor.offset=0;
   if(!ranksOnly)spotlightSession=undefined;
   }
+  if(!baseline&&journalReady&&pendingJobs.size){
+  for(let i=cursor.offset;i<entries.length;i++){
+  const entry=entries[i];
+  if(entry.type==="custom"&&entry.customType==="job_result")jobFrame(objectFields(entry),manager);
+  }
+  }
+  expireLaunches();
   if(baseline){
   spotlightSession=undefined;
   for(let i=entries.length-1;i>=0;i--){
@@ -2310,6 +2655,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   for(;cursor.offset<entries.length;cursor.offset++){
   const item=entries[cursor.offset],raw=objectFields(item);
   const asyncResult=raw.type==="custom_message"&&raw.customType==="async-result";
+  if(!ranksOnly&&!baseline&&journalReady&&runRef?.answers)observeAnswers(raw,asyncResult);
   const kind=raw.type==="custom"||asyncResult?raw.customType:raw.type;
   if((asyncResult||raw.type==="message")&&(!ranksOnly||!handoffs.size||ctx.getAsyncJobSnapshot))
   observeJobs(raw,asyncResult,baseline||!journalReady,ctx);
@@ -2329,6 +2675,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
  }
  function close(status:CaptureStatus, incomplete=false){
   settleReply();turnLeaf=undefined;
+  closeAnswers();
   if(incomplete){pollRanks();settleAdvisors(true);}
   settleWindows();
   const interrupted=incomplete||status==="error"||status==="aborted";
@@ -2352,6 +2699,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   finish(run,{"gen_ai.operation.name":"invoke_agent","omp.incomplete":incomplete,"omp.run.status":status,
   ...(terminal?{"omp.stop_reason":terminal}:{})},failed);
   }
+  previousReport=handoffPlan=undefined;
   unlinkParent();run=undefined;terminal=undefined;attempt=1;retrySettled=false;fallbackApplied=false;
   clearTurn();clearRequest();toolParents.clear();
  }
@@ -2361,10 +2709,13 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   sampleJobs();
   }
   for(const item of pendingJobs.values())if(item.ticket)item.box?.delete(item.ticket);
+  if(runRef?.answers){runRef.answers.closed=true;runRef.answers.pending.clear();}
+  taskLaunches.clear();parentAnswers=undefined;
   handoffs=new Set();parentJobs=undefined;
   pendingJobs.clear();generations.clear();openJobs=0;
   advisorOffsets.clear();armedAt=0;advisorPending=false;lastRun=undefined;
   lateCalls.clear();lateShapes.clear();lateSeen.clear();
+  previousReport=handoffPlan=undefined;
   pendingReply=undefined;turnLeaf=undefined;clearTurn();
   settling.length=0;cuts.clear();
   unlinkSpills(spillSession);spillSession=undefined;currentManager=undefined;rankBatch=0;
@@ -2412,7 +2763,9 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   root=upstream?.session??(spillSession&&liveBranch(spillSession)?spillSession.owner:sid);
   run=start("agent.run","AGENT",upstream,false,e);
   parentJobs=agentKind==="sub"&&parentAgentId&&root!==sid?upstream?.handoffs:undefined;
-  runRef={traceId:run.traceId,spanId:run.spanId,session:root,handoffs};
+  parentAnswers=agentKind==="sub"&&parentAgentId&&root!==sid?upstream?.answers:undefined;
+  runRef={traceId:run.traceId,spanId:run.spanId,session:root,handoffs,
+  answers:cfg.config&&repairEnabled()?{pending:new Set(),closed:false}:undefined};
   if(spillSession)spillSession.activeRun=runRef;
   stats=runStats();systemChanged=undefined;
   if(system){
@@ -2458,6 +2811,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
  listen("message_end",(e,ctx)=>{
   const m=e.message;
   if(m.role==="user"){
+  previousReport=handoffPlan=undefined;
   const text=readText(m.content);
   if(run&&text)currentInput(text,"user");
   if(run&&!fields.get(run)?.["input.value"])addText(run,"input.value",text);
@@ -2546,9 +2900,28 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   a["omp.input.source"]=input?inputSource:"unavailable";
   if(!isFailure(result))currentInput("","");
   const out=readText(m.content);
-  captureCall(s,m.content);addText(s,"output.value",out);
-  a["omp.output.kind"]=out?"text":stop==="toolUse"?"tool_calls":result!=="ok"?result:"empty";
+  const plan=handoffPlan;handoffPlan=undefined;
+  const report=agentKind==="sub"&&cfg.config?plainReport(objectFields(m)):undefined;
+  previousReport=report&&Number.isSafeInteger(m.timestamp)?
+  {timestamp:m.timestamp,hash:readDigest(report),manager:new WeakRef(ctx.sessionManager)}:undefined;
+  let modelOutput=out;
   const envelope=fields.get(run!)!;
+  delete envelope["omp.handoff.status"];
+  if(plan&&m.timestamp===plan.timestamp&&currentManager?.deref()===ctx.sessionManager){
+  const matched=report&&readDigest(report)===plan.hash;
+  const status=matched?plan.status:"changed";
+  if(matched)modelOutput=out.slice(plan.offset);
+  if(status==="preserved"){
+  if(agentId&&parentAnswers&&!parentAnswers.closed&&parentAnswers.pending.size<128)
+  parentAnswers.pending.add({owner:digest(agentId),hash:plan.hash,at:Date.now()});
+  else answerReceipt("unconfirmed");
+  }
+  a["omp.handoff.status"]=envelope["omp.handoff.status"]=status;
+  a["omp.handoff.previous_entry_id"]=plan.prior;
+  recordMetrics({"omp.delegation.answer_handoffs":1},s.startTimeUnixNano,{"omp.handoff.status":status},s.traceId);
+  }
+  captureCall(s,m.content);addText(s,"output.value",modelOutput);
+  a["omp.output.kind"]=out?"text":stop==="toolUse"?"tool_calls":result!=="ok"?result:"empty";
   for(const key of ["output.value","omp.original_units.output.value","omp.clipped.output.value"])delete envelope[key];
   if(envelope["omp.truncated"]&&!Object.keys(envelope).some(k=>k.startsWith("omp.clipped.")))delete envelope["omp.truncated"];
   envelope["omp.output.kind"]=a["omp.output.kind"];
@@ -2652,11 +3025,13 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   tools.set(e.toolCallId,{span:s,name,path,rawTarget,rank:{},read:{ordinal:stats.calls,batch}});
  });
  listen("tool_result",e=>{
-  if(e.toolName!=="read"||e.isError||!cfg.config?.spotlightContent)return;
+  if(!cfg.config?.spotlightContent)return;
   const entry=tools.get(e.toolCallId);
-  if(entry?.name!=="read"||!objectFields(e.details).spotlight)return;
+  if(!entry||entry.name!==e.toolName||!objectFields(e.details).spotlight)return;
   const part=Array.isArray(e.content)&&e.content.length===1?e.content[0]:undefined;
-  entry.proof=part?.type==="text"&&typeof part.text==="string"?readProof(part.text):undefined;
+  const sp=objectFields(objectFields(e.details).spotlight);
+  const expected=num(sp.holdout===true?sp.plainChars:sp.outChars);
+  entry.proof=part?.type==="text"&&typeof part.text==="string"?readProof(part.text,expected):undefined;
  });
  listen("tool_execution_end",(e,ctx)=>{
   const entry=tools.get(e.toolCallId);if(!entry)return;
@@ -2672,10 +3047,11 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   if(background)rememberLaunch(toolId(e.toolCallId),job.jobId,s,ctx,!shaped&&!entry.rank.status);
   if(failed){
   stats.failed++;
-  const code=details.exitCode,nonzero=bash&&nonzeroExit(code);
-  failure["omp.tool.failure_cause"]=!bash?"unknown":details.timedOut===true?"timeout":nonzero?"nonzero_exit":
-  job.type==="bash"&&job.state==="cancelled"?"cancelled":Object.keys(details).length?"unknown":"missing_details";
-  if(nonzero)fields.get(s)!["omp.tool.exit_code"]=code;
+  if(bash){
+  Object.assign(failure,foregroundFailure(result.details));
+  if(failure["omp.bash.evidence"]==="reported"&&nonzeroExit(details.exitCode))
+  fields.get(s)!["omp.tool.exit_code"]=details.exitCode;
+  }else failure["omp.tool.failure_cause"]="unknown";
   }
   const valid=!failed&&entry.name===name;
   const multiple=details.displayReadTargets!==undefined;
@@ -2690,7 +3066,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   entry.read.bounds=readBounds(details,sp);
   entry.read.raw=details.raw===true;
   const declared=num(sp.holdout===true||sp.gated===true?sp.plainChars:sp.outChars);
-  if(declared===undefined||declared===visible.length||comparison?.notice)
+  if(comparison?.consistent!==false&&(declared===undefined||declared===visible.length||comparison?.notice))
   entry.read.delivered=shaped?.metrics["omp.spotlight.delivered_tokens"];
   entry.read.plain=shaped?.metrics["omp.spotlight.plain_tokens"];
   const previous=follow.get(path);
@@ -2709,13 +3085,21 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   if(eligible){
   const plain=shaped.metrics["omp.spotlight.plain_tokens"];
   if(cuts.size>=128)attribute(cuts.keys().next().value!);
-  cuts.set(entry.rank,{dims:{...dims,"omp.tool.outcome":failed?"error":"success"},plain,
+  const labels:Attr={...dims,"omp.tool.outcome":valid?"success":"error"};
+  if(name==="grep"){
+  labels["omp.agent.role"]=agentKind==="sub"?"sub":"main";
+  labels["omp.spotlight.input_size"]=inputBand(num(sp.inTokens));
+  const expected=num(sp.holdout===true?sp.plainChars:sp.outChars);
+  labels["omp.spotlight.delivery_check"]=sp.tool===name&&expected===visible.length&&
+  entry.proof?.units===expected&&entry.proof.exact===readDigest(visible)?"verified":"unverified";
+  }
+  cuts.set(entry.rank,{dims:labels,plain,
   delivered:shaped.metrics["omp.spotlight.delivered_tokens"],start:s.startTimeUnixNano,trace:s.traceId});
   if(entry.rank.status||!call||!journalReady)attribute(entry.rank);
   }
   if(eligible&&name==="read"){
   const plain=shaped.metrics["omp.spotlight.plain_tokens"];
-  const size=plain<=1024?"small":plain<=4096?"medium":plain<=16384?"large":"very_large";
+  const size=inputBand(plain);
   const cohort={...dims,"omp.agent.role":agentKind==="sub"?"sub":"main","omp.spotlight.page_size":size,
   "omp.tool.outcome":valid?"success":"error"};
   recordMetrics({"omp.spotlight.followup.eligible":1},s.startTimeUnixNano,cohort,s.traceId);
@@ -2906,7 +3290,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   parentAgentId===hostId(ctx.agent?.parentId)&&(!sid||sid===ctx.sessionManager.getSessionId());}
   catch{return false;}
  }
- return {handlers,advisor,identify,journal,pollIdle,pollRanks,close,discard:discardStream,recent,owns,sampleFollow,
+ return {handlers,advisor,handoff,identify,journal,pollIdle,pollRanks,close,discard:discardStream,recent,owns,sampleFollow,
   parallel:(count:number)=>{stats.peak=Math.max(stats.peak,count);},
   get agentId(){return agentId;},get agentKind(){return agentKind;},get run(){return runRef;},
   get sid(){return sid;},get usage(){return usage;},get runCount(){return runCount;},get lastRequest(){return lastRequest;}};
@@ -2960,6 +3344,13 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   const child=childId(ctx),stream=child?children.get(child):primary;
   if(active()&&stream&&(!child||stream.owns(ctx))){stream.close("aborted",true);stream.discard();stream.identify(ctx);stream.journal(ctx,true);}
  });
+ pi.on("assistant_message",(e,ctx)=>{
+  try{
+  if(!enabled||ctx.agent?.kind!=="sub"||!active()||!allowed(ctx,cfg))return;
+  const child=childId(ctx);
+  return (child?children.get(child):primary)?.handoff(e.message,ctx);
+  }catch{warnings++;alert("delegated answer handoff warning");}
+ });
  const observe=pi.on.bind(pi) as unknown as (name:string,observer:Observation)=>void;
  for(const name of Object.keys(primary.handlers)){
   observe(name,(e,ctx)=>{
@@ -2970,7 +3361,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   try{owner?.advisor(e,ctx);}catch{warnings++;alert("advisor event warning");}
   return;
   }
-  if(name==="tool_result"&&e.type==="tool_result"&&e.toolName!=="read")return;
+  if(name==="tool_result"&&e.type==="tool_result"&&!objectFields(e.details).spotlight)return;
   if(!child&&!allowed(ctx,cfg)){stop("context changed");return;}
   const stream=child?children.get(child)??(["agent_start","before_agent_start"].includes(name)?openChild(child,ctx):undefined):primary;
   if(!stream||!stream.owns(ctx))return;
@@ -3114,7 +3505,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
  });
  function showDoctor(ctx:ExtensionContext){
   const local=cfg.config?"ready":"missing or invalid", central=control(cfg,cfg.source);
-  tell(ctx,`OTel ${version} doctor • OMP ${ompVersion??"unknown"} • installed settings=${local} (${cfg.reason}) • central control=${central} • exporter=${state()} • native traces=${nativeState()} • usage=${usageState}${usageCoverage()} • Spotlight originals=${cfg.config?.spotlightContent?"enabled":"off"} • advisor usage=${cfg.config?.advisorUsage?"enabled":"off"}. Use /otel health for storage monitoring or /otel test for transport.`);
+  tell(ctx,`OTel ${version} doctor • OMP ${ompVersion??"unknown"} • installed settings=${local} (${cfg.reason}) • central control=${central} • exporter=${state()} • native traces=${nativeState()} • usage=${usageState}${usageCoverage()} • Spotlight originals=${cfg.config?.spotlightContent?"enabled":"off"} • advisor usage=${cfg.config?.advisorUsage?"enabled":"off"} • delegated answer handoff=${repairEnabled()?"enabled (set delegatedAnswerHandoff to false to opt out)":"off"}. Use /otel health for storage monitoring or /otel test for transport.`);
  }
  function showHealth(ctx:ExtensionContext){
   if(!cfg.controlDir){tell(ctx,"OTel backend health unavailable: central control not configured. /otel test checks transport only.","warning");return;}
