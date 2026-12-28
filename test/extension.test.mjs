@@ -10,6 +10,8 @@ import {bind,resolveSettings} from '../index.ts';
 const platform=process.platform==='linux'&&process.env.WSL_DISTRO_NAME?'wsl':process.platform;
 // Exercise the installed baseline and the incoming standalone release with the same suite.
 const legacy=pkg.version==='3.0.6';
+// Run the same stop, overload and queue tests before and after the 3.0.14 sync.
+const slots=/^3\.0\.(?:[0-9]|1[0-3])$/.test(pkg.version)?8:2;
 const operation=s=>legacy?s.name:s.a['omp.operation'];
 const token="c".repeat(64);
 const sessionId='00000001-0001-4000-8000-000000000001';
@@ -341,6 +343,42 @@ test('spotlight journal entries report ranking once and stamp the run',async t=>
  assert.ok(!h.metrics().slice(metrics.length).some(m=>m.name.startsWith('omp.spotlight.rank.')));
 });
 
+test('a launch burst batches individual points and leaves no requests pending',async t=>{
+ let sends=0;
+ const gate=Promise.withResolvers();
+ const h=await harness(t,{},async url=>{
+   if(url.pathname.endsWith('/metrics')){sends++;await gate.promise;}
+   return Response.json({});
+ });
+ h.emit('agent_start');
+ try{
+   for(let i=0;i<32;i++)h.emit('before_subagent_spawn',{agent:'fixture'});
+   await nextTurn();assert.equal(sends,slots);
+ }finally{gate.resolve();}
+ assert.match(await h.state(),/metrics=32 .*metricDrops=0 .*unconfirmedMetrics=0 pending=0/);
+ assert.equal(sends,slots+1);
+ assert.equal(metricPoints(h.metrics(),'omp.agents.spawned').length,32);
+ h.emit('agent_end');
+});
+
+test('a closed socket after sending is unconfirmed and never replayed',async t=>{
+ let sends=0;
+ const h=await harness(t,{},url=>{
+   if(url.pathname.endsWith('/metrics')&&!sends++)throw Object.assign(new TypeError('PRIVATE_URL'),{code:'ECONNRESET'});
+   return Response.json({});
+ });
+ h.emit('agent_start');
+ const send=async()=>{h.emit('before_subagent_spawn',{agent:'fixture'});return h.state();};
+ assert.match(await send(),/unconfirmedMetrics=1.*[\s\S]*request-ECONNRESET/);
+ assert.equal(sends,1);
+ let status;
+ for(let i=0;i<12;i++)status=await send();
+ assert.match(status,/metrics=12 .*unconfirmedMetrics=1 pending=0/);
+ if(slots===2)assert.match(status,/last metrics issue=request-ECONNRESET .*attempts=1 unconfirmed=1 .*laterAck=yes/);
+ assert.doesNotMatch(JSON.stringify([h.notices,h.metrics()]),/PRIVATE_URL/);
+ h.emit('agent_end');
+});
+
 const rankingBurst=count=>Array.from({length:count},(_,i)=>({id:`rank-${i}`,type:'custom',customType:'spotlight:find',
  data:{ranker:'spotlight',spotlightMs:i+1,spotlightTokens:i+2,spotlightCostUsd:(i+1)/1024}}));
 
@@ -362,9 +400,10 @@ for(const mode of ['burst','overload','pause']){
   if(mode==='pause')await h.cmd('off');
   for(const ack of inflight)ack.resolve(Response.json({}));
   const status=await h.state();
-  assert.equal(inflight.length,8);
+  assert.equal(inflight.length,slots);
   assert.equal(polls,2);
-  const delivered=mode==='pause'?8:mode==='overload'?264:count;
+  // A rank produces four points. Up to 1024 points fit behind the active posts.
+  const delivered=mode==='pause'?slots:Math.min(count,slots+1024/4);
   const metrics=h.metrics(),rank=name=>metricPoints(metrics,`omp.spotlight.rank.${name}`,name==='duration_ms'?'gauge':'sum');
   const calls=rank('calls');
   assert.equal(calls.length,delivered);
@@ -375,8 +414,8 @@ for(const mode of ['burst','overload','pause']){
   assert.deepEqual(rank('cost_usd').map(p=>p.value),indices.map(i=>i/1024));
   const terminal=mode==='pause'?[]:[1];
   for(const name of ['omp.runs','omp.sessions'])assert.deepEqual(metricPoints(metrics,name).map(p=>p.value),terminal);
-  const lost=mode==='pause'?(count-8)*4+2:(count-delivered)*4;
-  assert.match(status,new RegExp(`dropped=0 metricDrops=${lost} .*unconfirmedMetrics=${mode==='pause'?32:0} pending=0`));
+  const lost=mode==='pause'?(count-slots)*4+2:(count-delivered)*4;
+  assert.match(status,new RegExp(`dropped=0 metricDrops=${lost} .*unconfirmedMetrics=${mode==='pause'?slots*4:0} pending=0`));
   for(const {url,body} of h.posts.filter(p=>p.url.endsWith('/metrics'))){
    assert.ok(Buffer.byteLength(body)<=96*1024,url);
    const series=JSON.parse(body).resourceMetrics[0].scopeMetrics[0].metrics;
@@ -811,17 +850,19 @@ test('full point backlog drops a snapshot atomically and does not replay after a
  h.emit('agent_start');
  for(let i=0;i<1030;i++)h.emit('before_subagent_spawn',{agent:'fixture'});
  h.emit('agent_end');await nextTurn();
- assert.equal(inflight.length,8);
+ assert.equal(inflight.length,slots);
  const marker=join(controlDir,'DISABLED');
  writeFileSync(marker,'disabled\n',{mode:0o600});
  inflight[0].resolve(Response.json({}));
  const status=await h.state();
- assert.match(status,/off \(central stop\).*metrics=1 .*metricDrops=1035 .*unconfirmedMetrics=7 pending=0/);
- assert.equal(h.posts.filter(p=>p.url.endsWith('/metrics')).length,8);
+ // 1030 launches, 2 terminal points and 11 context points. Only one ACK.
+ assert.match(status,/off \(central stop\).*metrics=1 /);
+ assert.match(status,new RegExp('metricDrops='+(1043-slots)+' .*unconfirmedMetrics='+(slots-1)+' pending=0'));
+ assert.equal(h.posts.filter(p=>p.url.endsWith('/metrics')).length,slots);
  unlinkSync(marker);delayed=false;await h.cmd('on');
  h.emit('agent_start');h.emit('agent_end');await nextTurn();await h.state();
  assert.equal(h.posts.filter(p=>snapshotMetrics(p.body).length).length,1);
- assert.equal(values(h,'omp.agents.spawned').length,8);
+ assert.equal(values(h,'omp.agents.spawned').length,slots);
 });
 
 test('a queued context snapshot revalidates OMP authorization before sending',async t=>{
@@ -838,7 +879,7 @@ test('a queued context snapshot revalidates OMP authorization before sending',as
  h.emit('agent_start');
  for(let i=0;i<8;i++)h.emit('before_subagent_spawn',{agent:'fixture'});
  h.emit('agent_end');await nextTurn();
- assert.equal(inflight.length,8);
+ assert.equal(inflight.length,slots);
  allowed=false;delayed=false;
  for(const ack of inflight)ack.resolve(Response.json({}));
  assert.match(await h.state(),/metricDrops=11 .*unconfirmedMetrics=0 pending=0/);
