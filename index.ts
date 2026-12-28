@@ -68,12 +68,15 @@ function answerMatches(text:unknown,id:string,hash:string){
 type JobSource="async"|"wait"|"cancel"|"bash"|"proc";
 type JobState="completed"|"failed"|"cancelled";
 type JobContext=Pick<ExtensionContext,"sessionManager">&Partial<Pick<ExtensionContext,"getAsyncJobSnapshot">>;
+type ReloadLink={index:number;proof:string;traceId:string;spanId:string;at:number;entryId?:string;failure?:FailureEvidence|null};
+type ReloadBatch={scope:string;at:number;offset:number;tail:string;links:ReloadLink[]};
 type AgentStream={
  parallel:(count:number)=>void;owns:(ctx:ExtensionContext)=>boolean;sampleFollow:()=>void;
  advisor:Observation;handoff:(message:WorkerReply,ctx:ExtensionContext)=>{content:WorkerReply["content"]}|undefined;
  handlers:Record<string,Observation>;identify:(ctx:ExtensionContext)=>void;close:(status:CaptureStatus,incomplete?:boolean)=>void;
- journal:(ctx:ExtensionContext,baseline?:boolean)=>void;pollIdle:()=>void;pollRanks:()=>void;
- discard:()=>void;recent:string[];readonly agentId?:string;readonly agentKind?:string;readonly run?:RunRef;readonly sid?:string;
+ suspend:(ctx:ExtensionContext)=>void;
+ journal:(ctx:ExtensionContext,baseline?:boolean,ranksOnly?:boolean,batch?:ReloadBatch)=>void;pollIdle:()=>void;pollRanks:()=>void;
+ discard:(reload?:boolean)=>void;recent:string[];readonly agentId?:string;readonly agentKind?:string;readonly run?:RunRef;readonly sid?:string;
  readonly usage:Record<string,number>;readonly runCount:number;readonly lastRequest?:UsageEvent;
 };
 function objectFields(value:unknown):Record<string,unknown>{
@@ -94,7 +97,7 @@ function readText(v:any,depth=0):string {
 function liveNotice(m:Record<string,unknown>,sid:string,agent:string|undefined,advice:boolean){
  if(m.display!==true||m.excludeFromContext||m.attribution!=="agent"||
   !Number.isSafeInteger(m.timestamp)||!num(m.timestamp))return;
- const d=objectFields(m.details),ids=new Set<string>();
+ const d=objectFields(m.details),ids=new Set<string>(),states:unknown[]=[];
  function batch(v:unknown):v is unknown[]{
   return Array.isArray(v)&&v.length>0&&v.length<=128&&Array.from(v).every(x=>x&&typeof x==="object");
  }
@@ -109,6 +112,7 @@ function liveNotice(m:Record<string,unknown>,sid:string,agent:string|undefined,a
   j.type!=="task"&&j.type!=="bash"&&j.type!=="eval"&&j.type!=="extension"||
   j.status!=="completed"&&j.status!=="failed"&&j.status!=="cancelled")return;
   ids.add(id);
+  states.push([j.type,j.status,j.ownerId,j.id===undefined||j.id===id]);
   }
   kind="async_result";break;
   }
@@ -124,6 +128,7 @@ function liveNotice(m:Record<string,unknown>,sid:string,agent:string|undefined,a
   const key=r.type+":"+id;
   if(ids.has(key))return;
   ids.add(key);
+  states.push([r.running,r.stopped,r.owner]);
   }
   kind="async_notify";break;
   }
@@ -147,7 +152,8 @@ function liveNotice(m:Record<string,unknown>,sid:string,agent:string|undefined,a
  if(Array.isArray(text)&&kind==="async_result"&&text.length<=256&&text[0]?.type==="text"&&
   Array.from(text).slice(1).every(v=>v?.type==="image"))text=text[0].text;
  if(typeof text!=="string"||!text)return;
- return {kind,text,key:digest(JSON.stringify([kind,m.timestamp,[...ids],kind==="async_result"?"":digest(text)]))};
+ return {kind,text,proof:digest(JSON.stringify([kind,[...ids],states,readDigest(text)])),
+  key:digest(JSON.stringify([kind,m.timestamp,[...ids],kind==="async_result"?"":digest(text)]))};
 }
 type WireAttribute={key:string;value:{intValue:string}|{doubleValue:number}|{boolValue:boolean}|{stringValue:string}};
 function attrs(a:Attr):WireAttribute[]{
@@ -311,7 +317,7 @@ function toolId(value:unknown){
 }
 type WorkerReply=Extract<ExtensionEvent,{type:"assistant_message"}>["message"];
 type ReportMark={timestamp:number;hash:string;manager:WeakRef<JobContext["sessionManager"]>};
-type HandoffPlan={status:"preserved"|"already_present"|"disabled"|"over_limit";prior:string;timestamp:number;hash:string;offset:number};
+type HandoffPlan={trigger:"match_and_result"|"result";status:"preserved"|"already_present"|"disabled"|"over_limit";prior:string;timestamp:number;hash:string;offset:number};
 const reportLimit=32768;
 function plainReport(m:Record<string,unknown>){
  if(m.role!=="assistant"||m.stopReason!=="stop"||!Array.isArray(m.content)||m.content.length>32)return;
@@ -339,7 +345,11 @@ function containsReport(text:string,prior:string){
  }
  return false;
 }
-function earlierReport(manager:JobContext["sessionManager"],previous:ReportMark,owner:string){
+function earlierReport(manager:JobContext["sessionManager"],previous:ReportMark,owner:string,sid:string,seen:string[]){
+ function proof(e:{timestamp:string}){
+  return liveNotice({...e,timestamp:Date.parse(e.timestamp)},sid,owner,false)?.proof;
+ }
+ let matchPending=false;
  if(manager!==previous.manager.deref())return;
  let id=hostId(manager.getLeafId()),prior:{id:string;text:string}|undefined;
  const jobs=new Map<string,{status:string;call?:string}>();
@@ -349,6 +359,8 @@ function earlierReport(manager:JobContext["sessionManager"],previous:ReportMark,
   id=hostId(e.parentId);
   if(e.type==="model_usage"||e.type==="custom"&&["spotlight:shape","spotlight:find"].includes(e.customType))continue;
   if(e.type==="custom_message"&&e.customType==="async-result"&&!prior&&!jobs.size){
+  if(seen.length>2||seen.length&&proof(e)!==seen.at(-1))return;
+  matchPending=seen.length===2;
   const batch=objectFields(e.details).jobs;
   if(!Array.isArray(batch)||!batch.length||batch.length>8)return;
   for(const row of batch){
@@ -359,6 +371,14 @@ function earlierReport(manager:JobContext["sessionManager"],previous:ReportMark,
   continue;
   }
   if(!jobs.size)return;
+  if(matchPending){
+  if(e.type!=="custom_message"||e.customType!=="async-notify"||proof(e)!==seen[0])return;
+  const reports=objectFields(e.details).reports;
+  if(!Array.isArray(reports)||reports.some(r=>r.type!=="bash"||r.running||
+  r.owner!==undefined&&r.owner!==sid||!jobs.has(r.id)))return;
+  matchPending=false;
+  continue;
+  }
   if(e.type==="custom"&&e.customType==="job_result"){
   const data=objectFields(e.data),result=objectFields(data.result),job=objectFields(objectFields(result.details).async);
   const match=jobs.get(bashId(job,owner)??""),call=toolId(data.toolCallId);
@@ -388,6 +408,14 @@ function attributesForIds(ids:Record<string,string|undefined>):Attr{
  return result;
 }
 const nonzeroExit=(code:unknown):code is number=>typeof code==="number"&&Number.isSafeInteger(code)&&code>0&&code<=255;
+function evalExit(details:Record<string,unknown>){
+ const cells=details.cells;
+ if(details.isError!==true||details.async!==undefined||details.aborted||details.cancelled||
+  details.language!=="js"&&details.language!=="python"||
+  !Array.isArray(cells)||cells.length!==1)return;
+ const cell=objectFields(cells[0]),exit=cell.exitCode;
+ if(cell.status==="error"&&!cell.aborted&&!cell.cancelled&&nonzeroExit(exit))return {language:details.language,exit};
+}
 function foregroundFailure(raw:unknown){
  const d=objectFields(raw),code=d.exitCode,j=objectFields(d.async);
  const evidence=(bucket:string,cause="unknown")=>({"omp.bash.evidence":bucket,"omp.tool.failure_cause":cause});
@@ -405,6 +433,20 @@ function foregroundFailure(raw:unknown){
  return evidence(["exitCode","timedOut","async","wallTimeMs","wallTimeNoticeEmitted","timeoutSeconds","timeoutDisabled",
   "requestedTimeoutSeconds","meta","service","trace","outputIncomplete","backgroundJobs","spotlight"].some(k=>k in d)?
   "insufficient":"unsupported");
+}
+function cachePrice(usage:unknown,model:unknown){
+ const u=objectFields(usage),cost=objectFields(u.cost),card=objectFields(model),rates=objectFields(card.cost);
+ const keys=["input","output","cacheRead","cacheWrite"];
+ const total=num(cost.total),input=num(u.input);
+ const same=(a:number,b:number)=>a===b||Math.abs(a-b)<=Math.max(a,b)*1e-8;
+ if(total===undefined||!input||!keys.every(k=>Number.isSafeInteger(num(u[k]))&&num(cost[k])!==undefined&&
+  (u[k]!==0||cost[k]===0))||!same(total,keys.reduce((s,k)=>s+Number(cost[k]),0)))return "unknown";
+ const direct=!rates.timeBased&&!rates.longContext&&keys.every(k=>num(rates[k])!==undefined&&
+  same(Number(rates[k])*Number(u[k])/1e6,Number(cost[k])));
+ if(!total)return direct&&card.pricingStatus==="free"&&keys.every(k=>rates[k]===0)?"free":"unknown";
+ if(!cost.input)return "unknown";
+ if(cost.output||cost.cacheRead||cost.cacheWrite)return "components";
+ return direct?"model":"input_only";
 }
 const priceEvidence=(value:unknown)=>num(value)===undefined?"missing":value===0?"ambiguous_zero":"positive";
 const journalKinds:Record<string,true>={model_usage:true,"spotlight:shape":true,"spotlight:find":true,"shake-delta-v1":true,
@@ -444,18 +486,21 @@ type SpillSession={
 };
 type SpillRegistry=WeakMap<object,Map<string,SpillSession>>;
 const spillProtocol="v1",spillReaders=[spillProtocol,"3.0.11","3.0.10","3.0.9","3.0.8"];
-function spillRegistry(protocol=spillProtocol):SpillRegistry|undefined{
- const slot=Symbol.for("@actu4l-human/omp-observability/spills/"+protocol);
+function sharedRegistry<T>(key:string,create:boolean):WeakMap<object,T>|undefined{
+ const slot=Symbol.for("@actu4l-human/omp-observability/"+key);
  const d=Object.getOwnPropertyDescriptor(globalThis,slot);
  if(!d){
-  if(protocol!==spillProtocol)return;
-  const registry:SpillRegistry=Object.freeze(new WeakMap<object,Map<string,SpillSession>>());
+  if(!create)return;
+  const registry=Object.freeze(new WeakMap<object,T>());
   Object.defineProperty(globalThis,slot,{value:registry});
   return registry;
  }
  if(d.configurable||d.writable||d.enumerable||!(d.value instanceof WeakMap)||
   Object.getPrototypeOf(d.value)!==WeakMap.prototype||!Object.isFrozen(d.value)||Reflect.ownKeys(d.value).length)return;
- return d.value as SpillRegistry;
+ return d.value as WeakMap<object,T>;
+}
+function spillRegistry(protocol=spillProtocol):SpillRegistry|undefined{
+ return sharedRegistry("spills/"+protocol,protocol===spillProtocol);
 }
 function spillMembers(artifacts:object){
  let members:Map<string,SpillSession>|undefined;
@@ -578,16 +623,17 @@ function readBounds(details:Record<string,unknown>,sp:Record<string,unknown>):Bo
  if(original.start!==undefined&&lines!==undefined&&!agree(original.start,Number(original.start)+lines-1))return;
  return result;
 }
-type RawTarget={file:string;selector:string;first:number;last?:number;skill?:boolean;joined?:number;priorRows?:number};
+type RawTarget={file:string;selector:string;first:number;last?:number;skill?:boolean;local?:boolean;snapshot?:string;joined?:number;priorRows?:number;inputMismatch?:boolean};
 function rawReadTarget(path:string):RawTarget|undefined{
  const m=/^([^;,\r\n]+?)(?::raw(?::([L\d.+,-]+))?|:([L\d.+,-]+):raw)$/i.exec(path.trim());
  if(!m)return;
  const file=m[1],selector=path.trim().slice(file.length+1),range=m[2]??m[3];
  const skill=/^skill:\/\/[a-zA-Z0-9_@-][\w.@-]*(?:\/[\w.@-]+)*$/.test(file)&&!/(?:^|\/)\.{1,2}(?:\/|$)/.test(file);
- if(!skill&&file.replace(/^[a-z]:[\\/]/i,"").includes(":"))return;
- if(!range)return {file,selector,first:1,skill};
+ const local=/^local:\/\/[a-zA-Z0-9_-]{1,180}\.md$/.test(file);
+ if(!skill&&!local&&file.replace(/^[a-z]:[\\/]/i,"").includes(":"))return;
+ if(!range)return {file,selector,first:1,skill,local};
  if(range.includes(",")){
-  if(skill||range.length>1024)return;
+  if(skill||local||range.length>1024)return;
   let end=0,joined=0,priorRows=0;
   for(const span of range.split(",")){
   const pair=/^([1-9]\d{0,8})-([1-9]\d{0,8})$/.exec(span);
@@ -604,34 +650,48 @@ function rawReadTarget(path:string):RawTarget|undefined{
  if(!Number.isSafeInteger(first)||!first||count&&!bounds[3])return;
  const last=bounds[3]===undefined?undefined:Number(bounds[3])+(count?first-1:0);
  if(last!==undefined&&(!Number.isSafeInteger(last)||last<=first))return;
- return {file,selector,first,last,skill};
+ return {file,selector,first,last,skill,local};
+}
+function noteProof(d:Record<string,unknown>,file:string,root?:string){
+ const src=objectFields(objectFields(d.meta).source),dc=objectFields(d.displayContent);
+ if(!root||src.type!=="internal"||src.value!==file||d.resolvedPath!==join(root,file.slice(8))||
+  d.raw!==true||d.rowPrefixes!==false||typeof dc.text!=="string"||dc.text.length>4*1024*1024||
+  !Number.isSafeInteger(dc.startLine)||!Number.isSafeInteger(d.totalLines))return;
+ return readDigest(d.resolvedPath+"\0"+dc.startLine+":"+d.totalLines+"\0"+dc.text);
 }
 type RawWindow={text?:string;candidate?:string;missing?:"raw_ranges_unavailable"};
+const hostFormats:Record<string,string>={"19.8.6":"base","19.8.7":"base","19.8.8":"base","19.8.9":"base","19.8.10":"simple","19.8.11":"legacy","19.8.12":"legacy","19.8.13":"target","19.8.14":"target","19.8.15":"target"};
+function hostFormat(host?:string){
+ return host&&Object.hasOwn(hostFormats,host)?hostFormats[host]:undefined;
+}
 function rawReadWindow(details:Record<string,unknown>,sp:Record<string,unknown>,visible:string,target:RawTarget,
- cwd:string,host?:string,proof?:ReadProof):RawWindow|undefined{
- if(!rawCut(sp)||sp.original!=null||sp.cappedTokens!==undefined||sp.gated===true||
+ cwd:string,host?:string,proof?:ReadProof,retained?:string,root?:string):RawWindow|undefined{
+ if(!rawCut(sp)||sp.original!=null&&!retained||sp.cappedTokens!==undefined||sp.gated===true||
   details.raw!==true||details.rowPrefixes!==false||details.displayReadTargets!==undefined)return;
  const held=sp.holdout===true,meta=objectFields(details.meta),source=objectFields(meta.source);
  const actual=objectFields(details.readTarget);
- const split=actual.path===target.file&&actual.sel===target.selector;
+ const split=actual.path===target.file&&(actual.sel===target.selector||
+  !!target.joined&&target.selector.startsWith("raw:")&&actual.sel===target.selector.slice(4)+":raw");
  const fileProof=source.type==="path"&&typeof source.value==="string"&&isAbsolute(source.value)&&
   resolve(source.value)===resolve(cwd,target.file);
  const display=objectFields(details.displayContent),rows=display.lineNumbers;
  const joined=target.joined,whole=target.skill||!!joined;
- const early=host==="19.8.11"||host==="19.8.12",recent=host==="19.8.13"||host==="19.8.14";
- if(whole&&(!(early||recent)||meta.truncation!==undefined||sp.plainChars!==sp.inChars||sp.cappedChars!==undefined))return;
+ const format=hostFormat(host),early=format==="legacy",recent=format==="target";
+ if(target.local&&(target.inputMismatch||!target.snapshot||target.snapshot!==noteProof(details,target.file,root)||
+  !proof||proof.exact!==readDigest(visible)))return;
+ if((whole||target.local)&&(!(early||recent)||meta.truncation!==undefined||sp.plainChars!==sp.inChars||sp.cappedChars!==undefined))return;
  if(joined){
-  if((early?details.readTarget!==undefined:!split)||!fileProof||details.displayContent!==undefined||
+  if(target.inputMismatch||(early?details.readTarget!==undefined:!split)||!fileProof||details.displayContent!==undefined||
   !proof||proof.exact!==readDigest(visible))return;
-  if(!held)return {missing:"raw_ranges_unavailable"};
+  if(!held&&!retained)return {missing:"raw_ranges_unavailable"};
  }
- const text=joined?visible:display.text,first=joined?1:num(display.startLine);
+ const text=joined?retained??visible:display.text,first=joined?1:num(display.startLine);
  const count=joined??(Array.isArray(rows)?rows.length:0);
  if(typeof text!=="string"||text.length<=12000||text.length!==sp.inChars||first!==target.first||
   count<2||count>3000||!Number.isSafeInteger(first+count)||
   (target.last!==undefined&&first+count-1>target.last)||
   text.length>4*1024*1024||Buffer.byteLength(text)>4*1024*1024)return;
- if(target.skill){
+ if(target.skill||target.local){
   const total=num(details.totalLines);
   if(source.type!=="internal"||source.value!==target.file||details.readTarget!==undefined||
   typeof details.resolvedPath!=="string"||!isAbsolute(details.resolvedPath)||!total||!Number.isSafeInteger(total)||
@@ -652,7 +712,7 @@ function rawReadWindow(details:Record<string,unknown>,sp:Record<string,unknown>,
  const expected=count+(lf&&whole?1:0);
  if(lines.length!==expected){
   const size=num(details.fileSize);
-  if(!joined||!held||!lf||!target.priorRows||lines.length-1<=target.priorRows||
+  if(!joined||!held&&!retained||!target.priorRows||lines.length-Number(lf)<=target.priorRows||
   lines.length>=expected||!size||!Number.isSafeInteger(size)||size<Buffer.byteLength(text))return;
  }
  if(held?visible!==text:visible.length!==sp.outChars||visible.length>=text.length)return;
@@ -668,8 +728,9 @@ function rawReadWindow(details:Record<string,unknown>,sp:Record<string,unknown>,
  const tail=":"+(start+shown)+"-"+(start+pageEnd(shown)-1)+":raw.]"+terminal;
  const candidate=head+target.file+tail;
  if(!held)return visible===candidate?{text}:undefined;
+ if(retained)return {text,candidate};
  const input=num(sp.inTokens),plain=num(sp.plainTokens),out=num(sp.outTokens);
- const qualified=target.skill||fileProof&&(host==="19.8.10"||early||recent&&split);
+ const qualified=target.skill||target.local||fileProof&&(format==="simple"||early||recent&&split);
  if(qualified&&sp.original===undefined&&sp.request===undefined&&
   sp.cappedChars===undefined&&candidate.length===sp.outChars&&candidate.length<text.length&&
   input&&plain&&out&&[input,plain,out].every(Number.isSafeInteger)&&input-out>=100&&
@@ -1071,8 +1132,11 @@ function captureQuality(a:Attr,bufferFull=false,diagnostic?:string):Attr{
   a["omp.spotlight.delivery_change"]!=="verified_footer")delivery="content_mismatch";
  let candidate=held?status("omp.spotlight.candidate","outChars","omp.spotlight.candidate_missing_reason"):"not_applicable";
  if(candidate==="ok"&&a["omp.spotlight.candidate_source"]==="raw_reconstructed")candidate="reconstructed";
+ const check=a["omp.spotlight.raw_check"];
+ if(check==="unverified"&&original==="ok")original="unverified_selection";
+ if(check==="candidate_mismatch"&&candidate==="ok")candidate="content_mismatch";
  const full=original.startsWith("ok")&&delivery.startsWith("ok")&&(!held||candidate==="ok"||candidate==="reconstructed");
- const missing=(v:string)=>v!=="content_mismatch"&&v!=="length_mismatch"&&!v.startsWith("ok")&&v!=="reconstructed"&&v!=="not_applicable";
+ const missing=(v:string)=>v!=="unverified_selection"&&v!=="content_mismatch"&&v!=="length_mismatch"&&!v.startsWith("ok")&&v!=="reconstructed"&&v!=="not_applicable";
  const parts=[original,delivery,candidate];
  const textStatus=bufferFull?"buffer_full":parts.includes("clipped")?"clipped":parts.some(missing)?"missing":"present";
  const expected=num(a[held?"omp.spotlight.plainChars":"omp.spotlight.outChars"]);
@@ -1411,9 +1475,11 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
  }
  function discard(){
   cancellation.abort();cancellation=new AbortController();
+  account("traces","disabled","rejected",queue.length);
   dropped+=queue.length;queue.length=0;queued=0;
   metricBacklog.length=0;
   for(const budget of [standardBudget,windowBudget]){
+  account("metrics","disabled","rejected",budget.points);
   metricDrops+=budget.points;budget.points=budget.bytes=0;
   }
   fields=new WeakMap();probeId="";
@@ -1431,7 +1497,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
  const clipped=new Set<string>();
  let fields=new WeakMap<Span,Attr>();
  let dropped=0,cut=0,queued=0,serial=0,advisorToolEvents=0;
- const queue:{wire:string;bytes:number}[]=[];
+ const queue:{wire:string;bytes:number;at:number}[]=[];
  let flight:Promise<void>|undefined;
  function protocolId(length:16|32,sid?:string,entryId?:string,agentId?:string){
   return createHash("sha256").update(JSON.stringify([instance,sid,entryId,agentId,process.pid,Date.now(),
@@ -1538,8 +1604,8 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   data[key]=String(data[key]).slice(0,Math.floor(String(data[key]).length/2)).replace(/[\uD800-\uDBFF]$/,"");
   wire=encode();bytes=Buffer.byteLength(wire)+1;
   }
-  if(bytes>512000||queued+bytes>8388608||queue.length>=512){dropped++;alert("span buffer full");return;}
-  queue.push({wire,bytes});queued+=bytes;
+  if(bytes>512000||queued+bytes>8388608||queue.length>=512){account("traces","buffer","rejected",1);dropped++;alert("span buffer full");return;}
+  queue.push({wire,bytes,at:performance.now()});queued+=bytes;
   if(queued>256000||queue.length>=32)void flush();
   return quality;
  }
@@ -1550,7 +1616,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
  const rawVersion=pi.pi?.VERSION;
  const release=/^((?:0|[1-9]\d{0,3})(?:\.(?:0|[1-9]\d{0,3})){2})(?:\+[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?$/;
  const ompVersion=typeof rawVersion==="string"&&rawVersion.length<=128?release.exec(rawVersion)?.[1]:undefined;
- const testedDelivery=ompVersion!==undefined&&/^19\.8\.1[1-4]$/.test(ompVersion);
+ const format=hostFormat(ompVersion),testedDelivery=format==="legacy"||format==="target";
  const resource={attributes:[
   {key:"service.name",value:{stringValue:service}},
   {key:"service.instance.id",value:{stringValue:instance}},
@@ -1574,23 +1640,83 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
  function reason(err:any,timer:AbortSignal){
   if(timer.aborted||err?.name==="TimeoutError")return "timeout";
   const code=String(err?.code||err?.cause?.code||"");
-  if(/^(?:EAI_AGAIN|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|ECONNRESET|ECONNREFUSED|ECONNABORTED|EPIPE|ETIMEDOUT|ConnectionRefused|ConnectionClosed|SocketError|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET)$/.test(code))return code;
+  if(/^(?:ETIMEDOUT|UND_ERR_(?:CONNECT|HEADERS|BODY)_TIMEOUT)$/.test(code))return "timeout";
+  if(/^(?:EAI_AGAIN|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|ECONNRESET|ECONNREFUSED|ECONNABORTED|EPIPE|ConnectionRefused|ConnectionClosed|SocketError|UND_ERR_SOCKET)$/.test(code))return code;
   if(/TLS|CERT|SSL|ISSUER/i.test(code))return "TLS";
   if(err?.name==="AbortError")return "aborted";
   if(err instanceof SyntaxError)return "invalid-json";
   return "transport-or-response";
  }
- async function post(signal:Signal,payload:object,n:number,healthReport=false):Promise<Outcome>{
-  const before=cancellation;
-  if(!active()||before!==cancellation||!token||process.env.NODE_TLS_REJECT_UNAUTHORIZED==="0"){
+ const closing=new AbortController();
+ const inflight=new Set<{signal:Signal;at:number}>();
+ type DeliveryResult="accepted"|"rejected"|"unconfirmed"|"retried";
+ const deliveries=new Map<string,{signal:Signal;response:string;result:DeliveryResult;count:number}>();
+ function account(signal:Signal,response:string,result:DeliveryResult,n:number){
+  if(!n)return;
+  const key=signal+"/"+response+"/"+result;
+  const bucket=deliveries.get(key)??{signal,response,result,count:0};
+  bucket.count+=n;
+  deliveries.set(key,bucket);
+ }
+ function retryDelay(header:string|null,attempt:number){
+  const hint=header?.trim()??"";
+  let minimum=0;
+  if(/^\d+$/.test(hint))minimum=Number(hint)*1000;
+  else if(/^[A-Za-z]{3}, .+ GMT$/.test(hint)){
+  const date=Date.parse(hint);
+  if(Number.isFinite(date))minimum=Math.max(0,date-Date.now());
+  }
+  return Math.ceil(Math.max(minimum,200*2**attempt)+Math.random()*150);
+ }
+ function delay(ms:number,signal:AbortSignal){
+  return new Promise<void>(resolve=>{
+  const id=setTimeout(done,ms);
+  function done(){clearTimeout(id);signal.removeEventListener("abort",done);resolve();}
+  if(signal.aborted)done();else signal.addEventListener("abort",done,{once:true});
+  });
+ }
+ async function acknowledgement(res:Response,signal:AbortSignal){
+  const reader=res.body?.getReader();
+  if(!reader)throw new SyntaxError();
+  const cancel=()=>{void reader.cancel().catch(()=>{});};
+  signal.addEventListener("abort",cancel,{once:true});
+  try{
+  const bytes=new Uint8Array(65536);
+  let length=0;
+  for(;;){
+  signal.throwIfAborted();
+  const chunk=await reader.read();
+  signal.throwIfAborted();
+  if(chunk.done)break;
+  if(length+chunk.value.byteLength>bytes.length){cancel();return;}
+  bytes.set(chunk.value,length);length+=chunk.value.byteLength;
+  }
+  try{return JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(bytes.subarray(0,length)));}
+  catch{throw new SyntaxError();}
+  }finally{signal.removeEventListener("abort",cancel);reader.releaseLock();}
+ }
+ async function post(signal:Signal,payload:object,n:number,healthReport=false,
+  queuedAt=performance.now(),authorized?:()=>boolean):Promise<Outcome>{
+  const before=cancellation,epoch=sessionEpoch;
+  const valid=()=>active()&&before===cancellation&&!!token&&process.env.NODE_TLS_REJECT_UNAUTHORIZED!=="0"&&
+  (!authorized||authorized());
+  if(!valid()){
+  if(!healthReport)account(signal,"disabled","rejected",n);
   return {accepted:0,rejected:n,uncertain:0,result:"disabled"};
   }
   const started=performance.now(),timer=AbortSignal.timeout(10000);
-  const report=(msg:string,accepted=0,rejected=0)=>{
+  const request=AbortSignal.any([timer,before.signal]),retry=AbortSignal.any([request,closing.signal]);
+  const item={signal,at:queuedAt};
+  if(!healthReport)inflight.add(item);
+  const report=(msg:string,response:string,accepted=0,rejected=0)=>{
   const unconfirmed=n-accepted-rejected;
-  if(!healthReport)uncertain[signal]+=unconfirmed;
+  if(!healthReport){
+  uncertain[signal]+=unconfirmed;
+  account(signal,response,"accepted",accepted);
+  account(signal,response,"rejected",rejected);
+  account(signal,response,"unconfirmed",unconfirmed);
+  }
   const result=msg+"/"+Math.round(performance.now()-started)+"ms";
-
   history.push(signal+"["+n+"] "+result);
   if(history.length>10)history.shift();
   if(msg!=="HTTP-200")alert(signal+" "+msg);
@@ -1598,33 +1724,63 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   };
   let phase="request";
   try{
+  const body=JSON.stringify(payload);
+  for(let attempt=0;;attempt++){
+  phase="request";
+  const abort=attempt?retry:request;
   const res=await fetch(new URL(origin+"/v1/"+signal),{method:"POST",
   headers:{"content-type":"application/json","accept":"application/json","authorization":"Bearer "+token},
-  redirect:"error",keepalive:false,body:JSON.stringify(payload),signal:AbortSignal.any([timer,before.signal])});
-  phase="HTTP-"+res.status+"-body";
-  if(res.status!==200||!res.headers.get("content-type")?.toLowerCase().includes("application/json")){
-  try{await res.body?.cancel();}catch{}
-  return report("HTTP-"+res.status+(res.status===200?"-non-json":""),0,[400,401,403,404,405,413,415,422,429].includes(res.status)?n:0);
+  redirect:"error",keepalive:false,body,signal:abort});
+  const code=res.status;
+  phase="HTTP-"+code+"-body";
+  if(code!==200){
+  void res.body?.cancel().catch(()=>{});
+  const transient=[408,429,502,503,504].includes(code);
+  const group=transient?"http_"+code:code>=500?"http_5xx":code>=400?"http_4xx":"unexpected_status";
+  if(transient&&!healthReport&&attempt<2&&!retry.aborted&&epoch===sessionEpoch){
+  const wait=retryDelay(res.headers.get("retry-after"),attempt);
+  if(wait+performance.now()-started<10000){
+  await delay(wait,retry);
+  if(!retry.aborted&&epoch===sessionEpoch&&performance.now()-started<10000&&valid()){
+  account(signal,group,"retried",n);
+  continue;
   }
-  const obj:any=await res.json();
-  if(!obj||Array.isArray(obj)||typeof obj!=="object"||Object.keys(obj).some(k=>k!=="partialSuccess"))return report("bad-reply");
-  const p=obj.partialSuccess??{};
-  if(typeof p!=="object"||Array.isArray(p))return report("bad-reply");
+  }
+  }
+  return report("HTTP-"+code,group,0,[400,401,403,404,405,413,415,422,429].includes(code)?n:0);
+  }
+  if(res.headers.get("content-type")?.split(";",1)[0].trim().toLowerCase()!=="application/json"){
+  void res.body?.cancel().catch(()=>{});
+  return report("HTTP-200-non-json","non_json");
+  }
+  const obj=await acknowledgement(res,abort);
+  if(obj===undefined)return report("HTTP-200-oversize","oversize");
+  if(!obj||Array.isArray(obj)||typeof obj!=="object"||Object.keys(obj).some(k=>k!=="partialSuccess"))
+  return report("bad-reply","invalid_ack");
+  const p=Object.hasOwn(obj,"partialSuccess")?obj.partialSuccess:{};
+  if(!p||typeof p!=="object"||Array.isArray(p))return report("bad-reply","invalid_ack");
   const key=signal==="metrics"?"rejectedDataPoints":"rejectedSpans";
-  if(Object.keys(p).some(k=>k!==key&&k!=="errorMessage"))return report("bad-fields");
-  const raw=p[key]??0;
+  if(Object.keys(p).some(k=>k!==key&&k!=="errorMessage")||
+  p.errorMessage!==undefined&&typeof p.errorMessage!=="string")return report("bad-fields","invalid_ack");
+  const raw=Object.hasOwn(p,key)?p[key]:0;
+  if(typeof raw!=="number"&&typeof raw!=="string"||!/^\d+$/.test(String(raw))||
+  !Number.isSafeInteger(Number(raw))||Number(raw)>n)return report("bad-count","invalid_ack");
   const bad=Number(raw);
-  if(!["number","string"].includes(typeof raw)||!/^\d+$/.test(String(raw))||!Number.isSafeInteger(bad)||bad<0||bad>n)return report("bad-count");
   if(p.errorMessage||bad)warnings++;
-  return report(p.errorMessage||bad?"partial":"HTTP-200",n-bad,bad);
-  }catch(err){return report(phase+"-"+reason(err,timer));}
+  return report(p.errorMessage||bad?"partial":"HTTP-200",bad?"partial":p.errorMessage?"warning":"ok",n-bad,bad);
+  }
+  }catch(err){
+  const why=reason(err,timer);
+  return report(phase+"-"+why,why==="timeout"?"timeout":why==="aborted"?"cancelled":
+  phase==="request"?"transport":"invalid_ack");
+  }finally{inflight.delete(item);}
  }
  const pending=new Set<Promise<void>>();
  type MetricPoint={asDouble:number;attributes:WireAttribute[];timeUnixNano:string;startTimeUnixNano?:string};
  type MetricSeries={name:string;unit:string}&({gauge:{dataPoints:MetricPoint[]}}|
   {sum:{aggregationTemporality:1;isMonotonic:true;dataPoints:MetricPoint[]}});
  type Budget={points:number;bytes:number;maxPoints:number;maxBytes:number};
- type MetricBatch={metrics:MetricSeries[];count:number;authorized?:()=>boolean;terminal?:boolean;budget?:Budget};
+ type MetricBatch={at?:number;metrics:MetricSeries[];count:number;authorized?:()=>boolean;terminal?:boolean;budget?:Budget};
  type QueuedMetrics=MetricBatch&{bytes:number;series:Map<string,MetricSeries>;budget:Budget};
  const metricBacklog:QueuedMetrics[]=[];
  const metricBatchPoints=128,metricBatchBytes=96*1024;
@@ -1642,7 +1798,10 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   if(value===undefined)continue;
   const rate=name.endsWith("tokens_per_second");
   const unit=rate?"{token}/s":name.endsWith("_ms")?"ms":name.includes("usd")?"USD":name.includes("tokens")&&!name.endsWith(".missing")?"{token}":"1";
-  const tags=response&&name==="omp.llm.responses"?attributes.concat(attrs(response)):attributes;
+  const price=response?.["omp.cache.price_source"];
+  const tags=response&&name==="omp.llm.responses"?attributes.concat(attrs(response)):
+  price&&["omp.cache.read_miss","omp.cache.baseline_usd","omp.cache.charges_usd"].includes(name)
+  ?attributes.concat(attrs({"omp.cache.price_source":price})):attributes;
   const point={asDouble:value,attributes:tags,timeUnixNano:time};
   const gauge=rate||name.endsWith("_ms")||name==="omp.run.parallel_peak"||name==="omp.bash.background_open"||name==="omp.spotlight.followup.pending"||/^omp\.(?:context|session|export)\./.test(name)||
   /^omp\.cache\.(?:warm_cost_usd|compact_cost_usd|miss_cost_usd|spent_usd|continuation_probability)$/.test(name);
@@ -1659,9 +1818,10 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
  function queueMetrics(batch:MetricBatch,healthReport=false){
   if(!batch.count)return;
   if(pending.size>=8&&healthReport)return;
+  batch.at=performance.now();
   const bytes=Buffer.byteLength(JSON.stringify(batch.metrics)),envelope=Buffer.byteLength(JSON.stringify(metricBody([])));
   if(batch.count>metricBatchPoints||bytes+envelope>metricBatchBytes){
-  if(!healthReport){metricDrops+=batch.count;alert("metric batch too large");}return;
+  if(!healthReport){account("metrics","buffer","rejected",batch.count);metricDrops+=batch.count;alert("metric batch too large");}return;
   }
   if(pending.size>=8){
   const budget=batch.budget??standardBudget;
@@ -1672,7 +1832,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   tail.count+batch.count<=metricBatchPoints&&tail.bytes+bytes<=metricBatchBytes;
   const added=bytes+(merge?0:envelope);
   if(budget.points+batch.count>pointLimit||budget.bytes+added>byteLimit){
-  metricDrops+=batch.count;alert("metric buffer full");return;
+  account("metrics","buffer","rejected",batch.count);metricDrops+=batch.count;alert("metric buffer full");return;
   }
   const group=merge?tail:{...batch,budget,metrics:[],count:0,bytes:envelope,series:new Map<string,MetricSeries>()};
   for(const metric of batch.metrics){
@@ -1689,8 +1849,8 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   sendMetrics(batch,healthReport);
  }
  function sendMetrics(batch:MetricBatch,healthReport=false){
-  if(batch.authorized&&!batch.authorized()){metricDrops+=batch.count;return;}
-  const task=post("metrics",metricBody(batch.metrics),batch.count,healthReport).then(ok=>{
+  if(batch.authorized&&!batch.authorized()){account("metrics","disabled","rejected",batch.count);metricDrops+=batch.count;return;}
+  const task=post("metrics",metricBody(batch.metrics),batch.count,healthReport,batch.at,batch.authorized).then(ok=>{
   points+=ok.accepted;
   if(!healthReport)metricDrops+=ok.rejected;
   }).finally(()=>{
@@ -1705,12 +1865,12 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
 
  async function send(){
   while(queue.length){
-  const rows:string[]=[];let size=0;
+  const rows:string[]=[],first=queue[0].at;let size=0;
   while(queue.length&&rows.length<32&&size+queue[0].bytes<=768000){
   const item=queue.shift()!;queued-=item.bytes;size+=item.bytes;rows.push(item.wire);
   }
   const body=traceBody(rows.map(row=>JSON.parse(row)));
-  const ok=await post("traces",body,rows.length);
+  const ok=await post("traces",body,rows.length,false,first);
   dropped+=ok.rejected;accepted+=ok.accepted;
   }
  }
@@ -1719,6 +1879,22 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   if(!flight)flight=send().finally(()=>{flight=undefined;});
   await flight;
   }
+ }
+ function heartbeat(lost:number,unconfirmed:number){
+  const when=now(),stamp=performance.now();
+  const values=metricSeries({"omp.export.dropped":lost,"omp.export.unconfirmed":unconfirmed,
+  "omp.export.cache_listener":1},metricAttributes({}),when,when);
+  for(const signal of ["traces","metrics"] as const){
+  let since=(signal==="traces"?queue[0]?.at:metricBacklog[0]?.at)??stamp;
+  for(const item of inflight)if(item.signal===signal)since=Math.min(since,item.at);
+  values.push(...metricSeries({"omp.export.queue_age_ms":Math.max(0,Math.round(stamp-since))},
+  metricAttributes({"omp.export.signal":signal}),when,when));
+  }
+  for(const {signal,response,result,count} of deliveries.values()){
+  values.push(...metricSeries({"omp.export.delivery":count},metricAttributes({"omp.export.signal":signal,
+  "omp.export.response":response,"omp.export.result":result}),when,when));
+  }
+  queueMetrics({metrics:values,count:values.length},true);
  }
  let maintenanceAt=0,reportedDropped=0,reportedUnconfirmed=0,lastPulse:number|undefined;
  const usageMaintenance:UsageMaintenance={};
@@ -1740,8 +1916,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   if(pending.size<8&&(due||lost!==reportedDropped||unconfirmed!==reportedUnconfirmed)){
   reportedDropped=lost;reportedUnconfirmed=unconfirmed;
   if(due)lastPulse=stamp;
-  recordMetrics({"omp.export.dropped":lost,"omp.export.unconfirmed":unconfirmed,
-  "omp.export.cache_listener":1},now());
+  heartbeat(lost,unconfirmed);
   if(due){
   primary.sampleFollow();
   for(const child of children.values())child.sampleFollow();
@@ -1797,7 +1972,13 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   discard();indicator();
  }
  const repairEnabled=()=>!!cfg.config&&cfg.config.delegatedAnswerHandoff!==false;
- async function enable(ctx:ExtensionContext){
+ const reloadStore=(create=false)=>sharedRegistry<ReloadBatch>("bash-reload/v1",create);
+ function takeReload(manager:object){
+  const store=reloadStore(),batch=store?.get(manager);
+  store?.delete(manager);
+  return batch;
+ }
+ async function enable(ctx:ExtensionContext,batch?:ReloadBatch){
   notifyUI=ctx.ui;
   if(active()||paused||closed)return;
   const why=denial(cfg);
@@ -1812,7 +1993,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   const why=denial(cfg);if(why){stop(why);return;}
   token=key;primary.identify(ctx);enabled=true;reasonOff="";lastPulse=undefined;
   if(!active())return;
-  primary.journal(ctx,true);
+  primary.journal(ctx,true,false,batch);
   indicator();maintain(true);
   if(ctx.hasUI)ctx.ui.notify("OTel "+version+" • full capture active • "+project+
   (repairEnabled()?" • saved task replies can include an earlier answer after background Bash":"")+" • /otel off to pause","info");
@@ -1926,14 +2107,15 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   if(header?.forkTrigger!=="task"||header.parentSession!==parentRef)return;
   const activeTools=pi.getActiveTools();
   if(!activeTools.includes("bash")||activeTools.includes("yield"))return;
-  const prior=earlierReport(ctx.sessionManager,previousReport,agentId);
+  const prior=earlierReport(ctx.sessionManager,previousReport,agentId,sid,reportCards);
   if(!prior)return;
   const prefix="Earlier answer before the background Bash result\n\n"+prior.text+"\n\nFollow-up after the background Bash result\n\n";
   const status=!repairEnabled()?"disabled":
   containsReport(text,prior.text.trim())?"already_present":
   prefix.length+text.length>Math.min(reportLimit,cfg.caps.output)?"over_limit":"preserved";
   const offset=status==="preserved"?prefix.length:0,final=offset?prefix+text:text;
-  handoffPlan={status,prior:prior.id,timestamp:m.timestamp,hash:readDigest(final),offset};
+  handoffPlan={status,trigger:reportCards.length===2?"match_and_result":"result",
+  prior:prior.id,timestamp:m.timestamp,hash:readDigest(final),offset};
   if(offset)return {content:m.content.map(b=>b.type==="text"?{...b,text:final}:b)};
  }
  function requestTiming(s:Span,a:Attr,completedAt?:number,duration?:number,timestamp?:number){
@@ -1961,6 +2143,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   return duration??Math.max(0,Number(BigInt(s.endTimeUnixNano)-BigInt(s.startTimeUnixNano))/1e6);
  }
  function currentInput(text:string,source:string,units=text.length,notice=""){
+  if(!notice)reportCards.length=0;
   input=text.slice(0,cfg.caps.input);inputSource=source;inputUnits=units;inputNotice=notice;retained=false;
  }
  let pendingPrompt="",pendingUnits=0;
@@ -1973,7 +2156,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   const part=text.slice(0,Math.max(0,cfg.caps.input-input.length));
   currentInput(input+sep+part,inputSource===source?source:"mixed",inputUnits+sep.length+units,inputNotice);
  }
- const noticeKeys=new Set<string>();
+ const noticeKeys=new Set<string>(),reportCards:string[]=[];
  function noticeInput(m:Record<string,unknown>,ctx:ExtensionContext){
   if(!turn||llm||turnStop||!sid||inputOwner?.deref()!==ctx.sessionManager)return;
   const item=liveNotice(m,sid,agentId,cfg.config?.advisorUsage===true);
@@ -1982,6 +2165,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   noticeKeys.add(item.key);
   if(retained)currentInput("","");
   appendInput(item.text,item.kind);
+  if(previousReport&&reportCards.length<3)reportCards.push(item.proof);
   inputNotice=!inputNotice||inputNotice===item.kind?item.kind:"multiple";
  }
  function clearTurn(){
@@ -2004,7 +2188,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
  let requestedModel:string|undefined,requestId:string|undefined,httpStatus:number|undefined,lastRequest:UsageEvent|undefined;
  type RankEvidence={status?:"scored"|"failed"|"zero_calls"|"unknown";calls?:number;ms?:number};
  type ReadObservation={ordinal:number;batch?:string;multipleRanges?:boolean;bounds?:Bounds;raw?:boolean;delivered?:number;plain?:number};
- const toolParents=new Map<string,string>(),tools=new Map<string,{span:Span;read:ReadObservation;name:unknown;path?:string;rawTarget?:RawTarget;proof?:ReadProof;rank:RankEvidence}>();
+ const toolParents=new Map<string,string>(),tools=new Map<string,{span:Span;read:ReadObservation;name:unknown;path?:string;rawTarget?:RawTarget;proof?:ReadProof;evalSeen?:boolean;evalExit?:ReturnType<typeof evalExit>;rank:RankEvidence}>();
  let headersAt:number|undefined,requestAt:number|undefined,lastSystem:string|undefined,systemChanged:boolean|undefined;
  function clearRequest(){requestedModel=requestId=undefined;httpStatus=headersAt=requestAt=undefined;}
  type Follow={opened:number;read:ReadObservation;parent:Pick<Span,"spanId"|"traceId"|"startTimeUnixNano">;dims:Attr;rank:RankEvidence;hidden?:Set<string>;
@@ -2030,7 +2214,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
  type Retired="expired"|"capacity"|"ambiguous"|"cancelled"|"unconfirmed"|"resolved";
  const launches=new Map<string,Launch>(),retired=new Map<string,Retired>();
  let handoffs=new Set<Ticket>(),parentJobs:Set<Ticket>|undefined;
- type PendingJob=Launch&{call:string;fenced:boolean;lane:LaneIdentity;ticket?:Ticket;box?:Set<Ticket>;failure?:FailureEvidence|null};
+ type PendingJob=Launch&{call:string;fenced:boolean;reloaded?:boolean;lane:LaneIdentity;ticket?:Ticket;box?:Set<Ticket>;failure?:FailureEvidence|null};
  function snapshot(ctx:JobContext){
   try{return ctx.getAsyncJobSnapshot?.();}catch{return;}
  }
@@ -2107,6 +2291,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   const a:Attr={"gen_ai.tool.name":"bash","gen_ai.tool.call.id":item.call,"omp.job.outcome":outcome,
   "omp.job.source":source,"omp.job.timing_source":exact?"settled":journal?"journal":"observed"};
   if(handoff)a["omp.job.handoff"]=true;
+  if(item.reloaded)a["omp.job.reloaded"]=true;
   if(duration!==undefined&&Number.isSafeInteger(duration))a["omp.job.duration_ms"]=duration;
   if(outcome==="cancelled")s.status={code:0};
   if(failure){
@@ -2181,7 +2366,8 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   if(!id||j.type!==undefined&&j.type!=="bash"||j.id!==undefined&&j.jobId!==undefined&&j.id!==j.jobId||
   j.ownerId!==undefined&&j.ownerId!==agentId)return;
   const hash=digest(id),item=pendingJobs.get(hash),status=source==="bash"?j.state:j.status;
-  if(item&&(item.manager.deref()!==currentManager?.deref()||item.session!==sid||at<item.at))return;
+  if(item&&(item.manager.deref()!==currentManager?.deref()||item.session!==sid||at<item.at||
+  item.reloaded&&(!Number.isFinite(at)||at>Date.now())))return;
   if(source==="bash"){
   if(!item||j.type!=="bash"||msg.toolCallId!==item.call)return;
   if(status==="running")item.fenced=false;
@@ -2388,7 +2574,8 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
  }
  function compareResult(ctx:ExtensionContext,parent:Span,sp:Record<string,unknown>,visible:string,
   shaped:NonNullable<ReturnType<typeof spotlightResult>>,name:string,details:Record<string,unknown>,path?:string,rawTarget?:RawTarget,failed=false,proof?:ReadProof){
-  const dims={"gen_ai.tool.name":name,...shaped.dims};
+  const layout=name==="read"&&rawCut(sp)?!rawTarget?"other":rawTarget.joined?"joined":rawTarget.skill?"skill":rawTarget.local?"local":"single":undefined;
+  const dims={"gen_ai.tool.name":name,...shaped.dims,...attributesForIds({"omp.spotlight.raw_layout":layout})};
   let hidden:Set<string>|undefined,notice:string|undefined,consistent=true;
   if(cfg.config?.spotlightContent===true){
   const original=objectFields(sp.original),held=shaped.outcome==="held_out"||shaped.outcome==="gated";
@@ -2402,7 +2589,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   const owner=comparisonOwner(ctx,sid,spillSession);
   if("reason" in owner)before.reason=owner.reason;
   else if(agentKind==="sub"&&!spillSession?.parent)before.reason="unverified_delegation";
-  else display=rawReadWindow(details,sp,cleaned??visible,rawTarget,ctx.cwd,ompVersion,proof);
+  else display=rawReadWindow(details,sp,cleaned??visible,rawTarget,ctx.cwd,ompVersion,proof,undefined,owner.root);
   }
   const raw=before.text??display?.text;
   const proposed=display?.candidate?{text:display.candidate,reason:undefined}:held?(typeof original.shapedUrl==="string"&&original.shapedUrl===original.url?
@@ -2414,6 +2601,12 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   const delegation=agentKind!=="sub"?"direct":
   !spillSession?.parent||"reason" in comparisonOwner(ctx,sid,spillSession)?"unverified":taskRoute;
   Object.assign(a,shaped.span,dims,{"omp.spotlight.source":source,"omp.spotlight.delegation":delegation});
+  if(layout==="joined"&&rawTarget&&before.text){
+  const check=path?rawReadWindow(details,sp,visible,rawTarget,ctx.cwd,ompVersion,proof,before.text):undefined;
+  if(!check?.text)a["omp.spotlight.raw_check"]="unverified";
+  else if(held&&proposed?.text!==check.candidate)a["omp.spotlight.raw_check"]="candidate_mismatch";
+  else a["omp.spotlight.raw_check"]="verified";
+  }
   const described=raw&&cleaned||visible;
   notice=deliveryNotice(ctx.cwd,name,details,sp,described,before.text,failed)??columnNotice(name,details,sp,described,before.text);
   consistent=deliveryEvidence(a,sp,visible,proof,raw,notice);
@@ -2421,6 +2614,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   a["omp.spotlight.delivery_change"]="control_cleanup";
   consistent=true;
   }
+  if(a["omp.spotlight.raw_check"]&&a["omp.spotlight.raw_check"]!=="verified")consistent=false;
   if(!consistent)notice=undefined;
   if(testedDelivery&&name==="bash"&&sp.tool===name&&a["omp.spotlight.delivery_change"]==="candidate_footer"&&
   a["omp.spotlight.delivery_stage"]==="at_result"&&typeof details.wallTimeNoticeEmitted==="boolean"&&
@@ -2440,7 +2634,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   const ranges=original.kept;
   if(Array.isArray(ranges)&&ranges.length<=5000&&ranges.every(v=>Array.isArray(v)&&v.length===2&&v.every(Number.isSafeInteger))){
   a["omp.spotlight.kept"]=JSON.stringify(ranges);
-  if(raw!==undefined)hidden=hiddenLines(raw,ranges);
+  if(raw!==undefined&&(!rawTarget?.joined||consistent))hidden=hiddenLines(raw,ranges);
   }
   const first=num(original.start),lines=num(original.lines);
   if(first!==undefined)a["omp.spotlight.start"]=first;
@@ -2501,6 +2695,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   recordMetrics(series,span.startTimeUnixNano,dims,span.traceId,false,{
   "omp.agent.role":agentKind==="sub"?"sub":"main","omp.input.source":a["omp.input.source"],
   "omp.input.capture":quality?.["omp.input.capture"]??"buffer_full",
+  "omp.cache.price_source":a["omp.cache.price_source"],
   ...(a["omp.input.notice"]?{"omp.input.notice":a["omp.input.notice"]}:{})});
  }
  function settleReply(){
@@ -2859,7 +3054,75 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   const sessionManager=ctx?.sessionManager??currentManager?.deref();
   if(sessionManager)journal(ctx??{sessionManager},false,true);
  }
- function journal(ctx:JobContext,baseline=false,ranksOnly=false){
+ function reloadScope(){
+  if(ompVersion!=="19.8.15"||agentKind!=="main"||agentDepth!==0||!sid||!agentId||parentAgentId||sid!==root)return;
+  return digest(JSON.stringify([version,ompVersion,spillScope,project,cfg.cwd,cfg.caps,
+  sid,sessionFile,agentId,agentName,agentDepth]));
+ }
+ function launchRecord(raw:unknown){
+  const entry=objectFields(raw),msg=objectFields(entry.message);
+  if(entry.type!=="message"||msg.role!=="toolResult"||msg.toolName!=="bash"||msg.isError)return;
+  const job=objectFields(objectFields(msg.details).async),id=bashId(job,agentId),call=toolId(msg.toolCallId);
+  if(!id||!call||job.state!=="running"||!hostId(entry.id))return;
+  if(typeof entry.timestamp!=="string"||!Number.isFinite(Date.parse(entry.timestamp)))return;
+  return {call,hash:digest(id),proof:digest(JSON.stringify([entry.id,entry.parentId,entry.timestamp,id,call,job.ownerId]))};
+ }
+ function suspend(ctx:ExtensionContext){
+  const scope=reloadScope(),manager=ctx.sessionManager;
+  if(!scope||!pendingJobs.size||!journalReady||!owns(ctx)||manager!==currentManager?.deref()||
+  !allowed(ctx,cfg)||!active())return;
+  const entries=manager.getEntries(),offset=entries.length,tail=hostId(entries.at(-1)?.id);
+  if(!tail||ledgerCursor.offset!==offset||ledgerCursor.tail!==tail)return;
+  const store=reloadStore(true);
+  if(!store||store.has(manager))return;
+  const matches=new Map<string,ReloadLink|null>();
+  for(let i=Math.max(0,offset-4096);i<offset;i++){
+  const found=launchRecord(entries[i]);
+  if(!found)continue;
+  const {hash,call,proof}=found,item=pendingJobs.get(hash);
+  if(!item||item.call!==call||item.fenced||item.ticket||item.manager.deref()!==manager||
+  item.session!==sid||Array.from(handoffs).some(t=>t.hash===hash))continue;
+  const {traceId,spanId,at,failure}=item;
+  matches.set(hash,matches.has(hash)?null:Object.freeze({index:i,proof,traceId,spanId,at,
+  entryId:item.lane.entryId,failure:failure&&Object.freeze({...failure})}));
+  }
+  const links=Array.from(matches.values()).filter((v):v is ReloadLink=>!!v);
+  if(!links.length)return;
+  Object.freeze(links);
+  store.set(manager,Object.freeze({scope,at:Date.now(),offset,tail:digest(tail),links}));
+  for(const [key,link] of matches)if(link)pendingJobs.delete(key);
+  recordMetrics({"omp.bash.background_reload":links.length},now(),{"omp.job.outcome":"offered"});
+ }
+ function restore(batch:ReloadBatch,entries:readonly unknown[],manager:JobContext["sessionManager"]){
+  const stamp=Date.now(),{scope,at,offset,tail,links}=batch;
+  if(!scope||scope!==reloadScope()||!Number.isSafeInteger(at)||stamp<at||stamp-at>60000||
+  !Number.isSafeInteger(offset)||offset<1||offset>entries.length||entries.length-offset>4096||
+  !Array.isArray(links)||!links.length||links.length>128||!Object.isFrozen(batch)||!Object.isFrozen(links))return;
+  const end=hostId(objectFields(entries[offset-1]).id);
+  if(!end||digest(end)!==tail)return;
+  const recovered=new Map<string,PendingJob>(),calls=new Set<string>();
+  for(const link of links){
+  const {index,proof,traceId,spanId,at:start,entryId,failure}=link;
+  if(!Object.isFrozen(link)||!Number.isSafeInteger(index)||index<0||index>=offset||
+  !Number.isSafeInteger(start)||start>at||stamp-start>=3600000||!hexId(traceId)||
+  typeof spanId!=="string"||!/^(?!0{16})[a-f0-9]{16}$/.test(spanId)||
+  (entryId!==undefined&&!hostId(entryId)))return;
+  const found=launchRecord(entries[index]);
+  if(!found||found.proof!==proof||recovered.has(found.hash)||calls.has(found.call))return;
+  if(failure&&(!Object.isFrozen(failure)||
+  failure.timedOut!==undefined&&typeof failure.timedOut!=="boolean"||
+  failure.exitCode!==undefined&&!nonzeroExit(failure.exitCode)||
+  failure.timeoutSeconds!==undefined&&(!Number.isSafeInteger(failure.timeoutSeconds)||failure.timeoutSeconds<=0)))return;
+  calls.add(found.call);
+  recovered.set(found.hash,{session:sid!,manager:new WeakRef(manager),job:found.hash,call:found.call,
+  traceId,spanId,at:start,lane:lane(entryId),failure,fenced:false,reloaded:true});
+  }
+  for(const [hash,item] of recovered){pendingJobs.set(hash,item);generations.add(hash);}
+  recordMetrics({"omp.bash.background_reload":recovered.size},now(),{"omp.job.outcome":"resumed"});
+  openJobs=-1;
+  return offset;
+ }
+ function journal(ctx:JobContext,baseline=false,ranksOnly=false,batch?:ReloadBatch){
   const manager=ctx.sessionManager;
   if(!manager?.getEntries||!active())return;
   try{
@@ -2872,8 +3135,13 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   cursor.offset=0;
   if(!ranksOnly)spotlightSession=undefined;
   }
-  if(!baseline&&journalReady&&pendingJobs.size){
-  for(let i=cursor.offset;i<entries.length;i++){
+  const resume=baseline&&batch?restore(batch,entries,manager):undefined;
+  if(baseline&&batch&&resume===undefined&&batch.scope&&batch.scope===reloadScope()&&
+  Object.isFrozen(batch)&&Array.isArray(batch.links)&&Object.isFrozen(batch.links)&&
+  batch.links.length>0&&batch.links.length<=128)
+  recordMetrics({"omp.bash.background_unresolved":batch.links.length},now(),{"omp.job.outcome":"reload_cutoff"});
+  if((resume!==undefined||!baseline&&journalReady)&&pendingJobs.size){
+  for(let i=resume??cursor.offset;i<entries.length;i++){
   const entry=entries[i];
   if(entry.type==="custom"&&entry.customType==="job_result")jobFrame(objectFields(entry),manager);
   }
@@ -2893,7 +3161,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   if(!ranksOnly&&!baseline&&journalReady&&runRef?.answers)observeAnswers(raw,asyncResult);
   const kind=raw.type==="custom"||asyncResult?raw.customType:raw.type;
   if((asyncResult||raw.type==="message")&&(!ranksOnly||!handoffs.size||ctx.getAsyncJobSnapshot))
-  observeJobs(raw,asyncResult,baseline||!journalReady,ctx);
+  observeJobs(raw,asyncResult,(baseline||!journalReady)&&(resume===undefined||cursor.offset<resume),ctx);
   if(ranksOnly&&kind!=="spotlight:shape"&&kind!=="spotlight:find")continue;
   if(kind==="spotlight:session"){if(!baseline)spotlightSession=objectFields(raw.data);continue;}
   if(typeof kind!=="string"||!Object.hasOwn(journalKinds,kind)||journalSeen.has(item.id))continue;
@@ -2938,9 +3206,9 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   unlinkParent();run=undefined;terminal=undefined;attempt=1;retrySettled=false;fallbackApplied=false;
   clearTurn();clearRequest();toolParents.clear();
  }
- function discardStream(){
+ function discardStream(reload=false){
   if(enabled){
-  for(const item of pendingJobs.values())endJob(item.fenced?"ambiguous":"open",item);
+  for(const item of pendingJobs.values())endJob(item.fenced?"ambiguous":reload?"reload_cutoff":"open",item);
   sampleJobs();
   }
   for(const item of pendingJobs.values())if(item.ticket)item.box?.delete(item.ticket);
@@ -3158,7 +3426,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   {timestamp:m.timestamp,hash:readDigest(report),manager:new WeakRef(ctx.sessionManager)}:undefined;
   let modelOutput=out;
   const envelope=fields.get(run!)!;
-  delete envelope["omp.handoff.status"];
+  delete envelope["omp.handoff.status"];delete envelope["omp.handoff.trigger"];
   if(plan&&m.timestamp===plan.timestamp&&currentManager?.deref()===ctx.sessionManager){
   const matched=report&&readDigest(report)===plan.hash;
   const status=matched?plan.status:"changed";
@@ -3168,9 +3436,10 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   parentAnswers.pending.add({owner:digest(agentId),hash:plan.hash,at:Date.now()});
   else answerReceipt("unconfirmed");
   }
-  a["omp.handoff.status"]=envelope["omp.handoff.status"]=status;
+  const evidence={"omp.handoff.status":status,"omp.handoff.trigger":plan.trigger};
+  Object.assign(a,evidence);Object.assign(envelope,evidence);
   a["omp.handoff.previous_entry_id"]=plan.prior;
-  recordMetrics({"omp.delegation.answer_handoffs":1},s.startTimeUnixNano,{"omp.handoff.status":status},s.traceId);
+  recordMetrics({"omp.delegation.answer_handoffs":1},s.startTimeUnixNano,evidence,s.traceId);
   }
   captureCall(s,m.content);addText(s,"output.value",modelOutput);
   a["omp.output.kind"]=out?"text":stop==="toolUse"?"tool_calls":result!=="ok"?result:"empty";
@@ -3210,7 +3479,11 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   "omp.cache.read_miss":r!==undefined&&i!==undefined&&i+r+(w??0)>0?Number(r===0):undefined};
   systemChanged=undefined;
   for(const [key,v] of Object.entries(observed))if(v!==undefined)a[key]=series[key]=v;
-  const unitCost=i&&num(price?.input)!==undefined?price!.input/i:undefined;
+  const matching=provider&&model&&ctx.model?.id===model&&ctx.model?.provider===provider&&
+  requested===model&&served===model&&(!upstreamProvider||upstreamProvider===provider)&&!fallbackApplied;
+  const source=cachePrice(u,matching?ctx.model:undefined);
+  a["omp.cache.price_source"]=source;
+  const unitCost=i&&source!=="unknown"&&source!=="input_only"?price!.input/i:undefined;
   if(unitCost!==undefined&&Number.isFinite(unitCost)&&r!==undefined&&w!==undefined&&
   (!r||num(price?.cacheRead)!==undefined)&&(!w||num(price?.cacheWrite)!==undefined)){
   const baseline=(r+w)*unitCost,charge=(r?price!.cacheRead:0)+(w?price!.cacheWrite:0);
@@ -3276,12 +3549,20 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   tools.set(e.toolCallId,{span:s,name,path,rawTarget,rank:{},read:{ordinal:stats.calls,batch,
   multipleRanges:!!path&&String(input.path).includes(",")}});
  });
- listen("tool_result",e=>{
-  if(!cfg.config?.spotlightContent)return;
+ listen("tool_result",(e,ctx)=>{
   const entry=tools.get(e.toolCallId);
-  if(!entry||entry.name!==e.toolName||!objectFields(e.details).spotlight)return;
+  if(!entry||entry.name!==e.toolName)return;
+  if(entry.name==="eval"&&testedDelivery){
+  entry.evalExit=!entry.evalSeen&&e.isError===true?evalExit(objectFields(e.details)):undefined;
+  entry.evalSeen=true;
+  }
+  if(!cfg.config?.spotlightContent||!objectFields(e.details).spotlight)return;
   const target=entry.rawTarget;
-  if(target?.joined&&objectFields(e.input).path!==target.file+":"+target.selector)entry.rawTarget=undefined;
+  if((target?.joined||target?.local)&&objectFields(e.input).path!==target.file+":"+target.selector)target.inputMismatch=true;
+  if(target?.local){
+  const owner=comparisonOwner(ctx,sid,spillSession);
+  target.snapshot="reason" in owner?undefined:noteProof(objectFields(e.details),target.file,owner.root);
+  }
   const part=Array.isArray(e.content)&&e.content.length===1?e.content[0]:undefined;
   const sp=objectFields(objectFields(e.details).spotlight);
   const expected=num(sp.holdout===true?sp.plainChars:sp.outChars);
@@ -3298,6 +3579,8 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   const failed=!!(e.isError||result.isError);
   const failure:Attr={};
   const bash=name==="bash"&&entry.name===name,job=objectFields(details.async);
+  const cell=failed&&name==="eval"&&entry.name===name&&entry.evalExit?evalExit(details):undefined;
+  const cellExit=cell&&cell.language===entry.evalExit?.language&&cell.exit===entry.evalExit.exit?cell.exit:undefined;
   const background=bash&&!failed&&job.type==="bash"&&job.state==="running";
   if(background)rememberLaunch(toolId(e.toolCallId),job.jobId,s,ctx,!shaped&&!entry.rank.status);
   if(failed){
@@ -3306,6 +3589,9 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   Object.assign(failure,foregroundFailure(result.details));
   if(failure["omp.bash.evidence"]==="reported"&&nonzeroExit(details.exitCode))
   fields.get(s)!["omp.tool.exit_code"]=details.exitCode;
+  }else if(cellExit){
+  failure["omp.tool.failure_cause"]="nonzero_exit";
+  fields.get(s)!["omp.tool.exit_code"]=cellExit;
   }else failure["omp.tool.failure_cause"]="unknown";
   }
   const valid=!failed&&entry.name===name;
@@ -3315,7 +3601,8 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   const path=name==="read"&&valid&&!multiple
   ?typeof resolved==="string"&&resolved.length>0&&resolved.length<=4096?readIdentity(ctx.cwd,resolved):entry.path
   :undefined;
-  const comparison=shaped&&compareResult(ctx,s,sp,visible,shaped,name,valid||bash?details:{},
+  const evalNotice=cellExit&&entry.proof?.units===visible.length&&entry.proof.exact===readDigest(visible);
+  const comparison=shaped&&compareResult(ctx,s,sp,visible,shaped,name,valid||bash||evalNotice?details:{},
   valid?entry.path:undefined,entry.rawTarget,failed,entry.proof);
   if(path){
   if(!entry.read.multipleRanges)entry.read.bounds=readBounds(details,sp);
@@ -3545,7 +3832,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   parentAgentId===hostId(ctx.agent?.parentId)&&(!sid||sid===ctx.sessionManager.getSessionId());}
   catch{return false;}
  }
- return {handlers,advisor,handoff,identify,journal,pollIdle,pollRanks,close,discard:discardStream,recent,owns,sampleFollow,
+ return {handlers,advisor,handoff,identify,journal,suspend,pollIdle,pollRanks,close,discard:discardStream,recent,owns,sampleFollow,
   parallel:(count:number)=>{stats.peak=Math.max(stats.peak,count);},
   get agentId(){return agentId;},get agentKind(){return agentKind;},get run(){return runRef;},
   get sid(){return sid;},get usage(){return usage;},get runCount(){return runCount;},get lastRequest(){return lastRequest;}};
@@ -3562,18 +3849,20 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   if(old){old.close("aborted",true);old.discard();}
   const child=makeStream();child.identify(ctx);child.journal(ctx,true);children.set(id,child);return child;
  }
- function closeSession(){
+ function closeSession(reload=false){
   sessionEpoch++;
   if(active()){
   for(const c of children.values())c.close("aborted",true);
   primary.close("aborted",true);
   }
-  for(const c of children.values())c.discard();
-  primary.discard();children.clear();primary=makeStream();probeId=lastProbe="";lastTrace="-";advisorToolEvents=0;
+  for(const c of children.values())c.discard(reload);
+  primary.discard(reload);children.clear();primary=makeStream();probeId=lastProbe="";lastTrace="-";advisorToolEvents=0;
  }
- async function change(_event:unknown,ctx:ExtensionContext){
+ async function change(event:{type:string},ctx:ExtensionContext){
   const child=childId(ctx);
   if(child&&primary.agentKind){openChild(child,ctx);return;}
+  const prior=takeReload(ctx.sessionManager);
+  const batch=event?.type==="session_start"&&!enabled&&!paused&&!closed?prior:undefined;
   if(enabled&&!allowed(ctx,cfg))stop("directory changed");
   closeSession();
   if(cfg.config&&ctx.cwd){
@@ -3592,7 +3881,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   cfg={...cfg,cwd:root,project,reason:cfg.enabled?(next!==local?"delegated":test?"validation":"default"):cfg.reason};
   }
   primary.identify(ctx);
-  if(active())primary.journal(ctx,true);else await enable(ctx);
+  if(active())primary.journal(ctx,true);else await enable(ctx,batch);
  }
  pi.on("session_start",change);pi.on("session_switch",change);pi.on("session_branch",change);
  pi.on("session_clear",(_event,ctx)=>{
@@ -3616,7 +3905,8 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   try{owner?.advisor(e,ctx);}catch{warnings++;alert("advisor event warning");}
   return;
   }
-  if(name==="tool_result"&&e.type==="tool_result"&&!objectFields(e.details).spotlight)return;
+  if(name==="tool_result"&&e.type==="tool_result"&&!objectFields(e.details).spotlight&&
+  !(testedDelivery&&e.toolName==="eval"))return;
   if(!child&&!allowed(ctx,cfg)){stop("context changed");return;}
   const stream=child?children.get(child)??(["agent_start","before_agent_start"].includes(name)?openChild(child,ctx):undefined):primary;
   if(!stream||!stream.owns(ctx))return;
@@ -3626,9 +3916,9 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   }catch{warnings++;alert("event handler warning");}
   });
  }
- async function drain(){
+ async function drain(limit=11500){
   const {promise,resolve}=Promise.withResolvers<void>();
-  const timer=setTimeout(resolve,11500);
+  const timer=setTimeout(resolve,limit);
   const wait=async()=>{while(queue.length||flight||pending.size)await Promise.all([flush(),...pending]);};
   try{await Promise.race([wait(),promise]);}finally{clearTimeout(timer);}
  }
@@ -3640,9 +3930,14 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   if(active()){stream.journal(ctx);stream.close("aborted",true);}
   stream?.discard();children.delete(child);return;
   }
-  clearInterval(timer);
-  if(ctx&&active())primary.journal(ctx);
-  closeSession();await drain();closed=true;stop("closed");
+  clearInterval(timer);closing.abort();
+  const reload=(_event as {reason?:unknown})?.reason==="reload";
+  if(ctx&&active()){
+  primary.journal(ctx);
+  if(reload)try{primary.suspend(ctx);}catch{warnings++;alert("Bash reload cutoff");}
+  else takeReload(ctx.sessionManager);
+  }
+  closeSession(reload);await drain(1500);closed=true;stop("closed");
  });
  const state=()=>active()?"active":("off ("+reasonOff+")");
  const tell=(ctx:ExtensionContext,message:string,level:"info"|"warning"|"error"="info")=>ctx.ui.notify(message,level);
@@ -3760,7 +4055,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
  });
  function showDoctor(ctx:ExtensionContext){
   const local=cfg.config?"ready":"missing or invalid", central=control(cfg,cfg.source);
-  tell(ctx,`OTel ${version} doctor • OMP ${ompVersion??"unknown"} • installed settings=${local} (${cfg.reason}) • central control=${central} • exporter=${state()} • native traces=${nativeState()} • usage=${usageState}${usageCoverage()} • Spotlight originals=${cfg.config?.spotlightContent?"enabled":"off"} • advisor usage=${cfg.config?.advisorUsage?"enabled":"off"} • delegated answer handoff=${repairEnabled()?"enabled (set delegatedAnswerHandoff to false to opt out)":"off"}. Use /otel health for storage monitoring or /otel test for transport.`);
+  tell(ctx,`OTel ${version} doctor • OMP ${ompVersion??"unknown"} • delivery evidence=${testedDelivery?"verified":"limited (unqualified native format)"} • installed settings=${local} (${cfg.reason}) • central control=${central} • exporter=${state()} • native traces=${nativeState()} • usage=${usageState}${usageCoverage()} • Spotlight originals=${cfg.config?.spotlightContent?"enabled":"off"} • advisor usage=${cfg.config?.advisorUsage?"enabled":"off"} • delegated answer handoff=${repairEnabled()?"enabled (set delegatedAnswerHandoff to false to opt out)":"off"}. Use /otel health for storage monitoring or /otel test for transport.`);
  }
  function showHealth(ctx:ExtensionContext){
   if(!cfg.controlDir){tell(ctx,"OTel backend health unavailable: central control not configured. /otel test checks transport only.","warning");return;}
