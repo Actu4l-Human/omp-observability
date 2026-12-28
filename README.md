@@ -53,6 +53,7 @@ In 3.0.7, a linked agent shares the owning `session.id` while `gen_ai.conversati
 
 | Command | Effect |
 | --- | --- |
+| `/otel status` | Check delivery counts, recent acknowledgements and the latest export issues. |
 | `/otel off` | Pause this session. In-flight requests may finish. |
 | `/otel off persistent` | Write a local `DISABLED` marker. Confirm success and close other sessions. |
 | `/otel on` | Resume a paused session if all controls permit it. Cannot override a persistent stop. |
@@ -61,6 +62,18 @@ In 3.0.7, a linked agent shares the owning `session.id` while `gen_ai.conversati
 | `/otel help` | List all commands. |
 
 Usage history in the profile is bounded by retention and size. Local stops and uninstall do not delete remote data, usage files, credentials or exports. To remove the plugin, stop capture, close active sessions and run `omp plugin uninstall observability@actu4l-human`. Retire credentials and private files separately. Restore any previous client only after checking settings and stop state.
+
+## Check delivery
+
+From 3.0.14, the exporter sends up to two regular metric batches at once. A separate heartbeat reports the queue while those slots are busy. A burst of points can share a request. Spotlight result and comparison counters share the same request and timestamps when comparison capture is enabled.
+
+If OMP reports `metrics unconfirmed`, run `/otel status` in that session. Check the latest metrics issue, UTC time, attempt count and affected points. A later acknowledgement (`laterAck=yes`) applies to a subsequent request. The earlier points remain uncertain. A heartbeat issue applies only to the exporter's own health report. Repeated warnings for the same signal and cause are limited to once every five minutes. The counters keep increasing for each affected request.
+
+- A refused connection or temporary resolver failure can be retried before sending. A reset, timeout, failed response stream or invalid acknowledgement can happen after acceptance. The exporter leaves those deliveries unconfirmed to avoid duplicate counts.
+- For a rejection, check the HTTP code, authorized route and payload limit. For a TLS or redirect error, check the configured HTTPS origin and its certificate. Keep verification enabled.
+- A successful `/otel test` checks gateway acknowledgement. Check the destination separately for stored data. Keep credentials, URLs and raw exception text out of issue reports.
+
+A raw read covering disjoint ranges can lose its original rows inside the host before the extension runs. The plugin uses only the evidence OMP retained. It never reopens the source to recreate missing rows. An extension upgrade alone cannot restore those rows.
 
 ## Updates
 
