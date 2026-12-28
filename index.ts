@@ -1465,10 +1465,12 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
  const runtime=cfg.windows?"windows":process.platform==="linux"&&process.env.WSL_DISTRO_NAME?"wsl":process.platform;
  const identity=cfg.identity;
  function alert(msg:string,force=false){
-  if(force||Date.now()-warnAt>=30000){
+  if(force||Date.now()<warnAt||Date.now()-warnAt>=30000){
   warnAt=Date.now();
   try{notifyUI?.notify("OTel "+msg+" • /otel status","warning");}catch{}
+  return true;
   }
+  return false;
  }
  function indicator(){
   try{notifyUI?.setStatus?.("omp-otel",enabled?"OTel: FULL":closed?undefined:"OTel: OFF");}catch{}
@@ -1637,15 +1639,53 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
 
  const uncertain={traces:0,metrics:0};
  const history:string[]=[];
- function reason(err:any,timer:AbortSignal){
-  if(timer.aborted||err?.name==="TimeoutError")return "timeout";
-  const code=String(err?.code||err?.cause?.code||"");
+ function reason(err:unknown,timer:AbortSignal){
+  if(timer.aborted)return "timeout";
+  let error=err;
+  for(let depth=0;depth<4&&error&&typeof error==="object";depth++){
+  const e=error as {name?:unknown;code?:unknown;cause?:unknown};
+  if(e.name==="TimeoutError")return "timeout";
+  if(e.name==="AbortError")return "aborted";
+  if(error instanceof AggregateError)return "multiple-errors";
+  const code=typeof e.code==="string"&&e.code.length<=64?e.code:"";
   if(/^(?:ETIMEDOUT|UND_ERR_(?:CONNECT|HEADERS|BODY)_TIMEOUT)$/.test(code))return "timeout";
-  if(/^(?:EAI_AGAIN|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|ECONNRESET|ECONNREFUSED|ECONNABORTED|EPIPE|ConnectionRefused|ConnectionClosed|SocketError|UND_ERR_SOCKET)$/.test(code))return code;
+  if(/^(?:EAI_AGAIN|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|ECONNRESET|ECONNREFUSED|ECONNABORTED|EPIPE|ConnectionRefused|ConnectionClosed|SocketError|UND_ERR_SOCKET|EADDRNOTAVAIL|EMFILE|ENFILE|ENOBUFS|ENOMEM|EACCES|EPERM)$/.test(code))return code;
   if(/TLS|CERT|SSL|ISSUER/i.test(code))return "TLS";
-  if(err?.name==="AbortError")return "aborted";
-  if(err instanceof SyntaxError)return "invalid-json";
-  return "transport-or-response";
+  if(code==="UnexpectedRedirect"||code==="ERR_FR_TOO_MANY_REDIRECTS")return "redirect";
+  if(error instanceof SyntaxError)return "invalid-json";
+  error=e.cause;
+  }
+  return err instanceof TypeError?"fetch-type-error":"unknown-error";
+ }
+ function transportGroup(why:string){
+  if(/^(?:EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|ECONNREFUSED|ConnectionRefused)$/.test(why))return "connect";
+  if(/^(?:ECONNRESET|ECONNABORTED|EPIPE|ConnectionClosed|SocketError|UND_ERR_SOCKET)$/.test(why))return "socket";
+  if(/^(?:EADDRNOTAVAIL|EMFILE|ENFILE|ENOBUFS|ENOMEM)$/.test(why))return "local_resource";
+  if(why==="EPERM"||why==="EACCES")return "denied";
+  if(why==="redirect")return "redirect";
+  return why==="TLS"?"tls":why==="ENOTFOUND"?"dns":why==="timeout"?"timeout":why==="aborted"?"cancelled":"transport";
+ }
+ type ReportSource=Signal|"heartbeat";
+ type ExportIssue={reason:string;at:number;attempts:number;unconfirmed:number;rejected:number;
+  issues:number;laterAck:boolean;notified:number};
+ const issues=new Map<ReportSource,ExportIssue>();
+ function recordIssue(source:ReportSource,reason:string,attempts:number,unconfirmed:number,rejected:number){
+  const prior=issues.get(source);
+  if(reason==="HTTP-200"){
+  if(prior)prior.laterAck=true;
+  return;
+  }
+  const at=Date.now(),notified=prior?.reason===reason?prior.notified:-Infinity;
+  const issue={reason,at,attempts,unconfirmed,rejected,issues:(prior?.issues??0)+1,laterAck:false,notified};
+  issues.set(source,issue);
+  if(at>=notified&&at-notified<300000)return;
+  const outcome=unconfirmed?"unconfirmed="+unconfirmed:rejected?"rejected="+rejected:"accepted with warning";
+  if(alert(source+" "+outcome+" ("+reason+")"))issue.notified=at;
+ }
+ function issueSummary(){
+  return [...issues].map(([source,i])=>"last "+source+" issue="+i.reason+" at="+new Date(i.at).toISOString()+
+  " attempts="+i.attempts+" unconfirmed="+i.unconfirmed+" rejected="+i.rejected+" issues="+i.issues+
+  " laterAck="+(i.laterAck?"yes":"no")+"\n").join("");
  }
  const closing=new AbortController();
  const inflight=new Set<{signal:Signal;at:number}>();
@@ -1708,6 +1748,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   const request=AbortSignal.any([timer,before.signal]),retry=AbortSignal.any([request,closing.signal]);
   const item={signal,at:queuedAt};
   if(!healthReport)inflight.add(item);
+  let attempts=0;
   const report=(msg:string,response:string,accepted=0,rejected=0)=>{
   const unconfirmed=n-accepted-rejected;
   if(!healthReport){
@@ -1717,36 +1758,45 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   account(signal,response,"unconfirmed",unconfirmed);
   }
   const result=msg+"/"+Math.round(performance.now()-started)+"ms";
-  history.push(signal+"["+n+"] "+result);
+  const source=healthReport?"heartbeat":signal;
+  history.push(source+"["+n+"] "+result);
   if(history.length>10)history.shift();
-  if(msg!=="HTTP-200")alert(signal+" "+msg);
+  recordIssue(source,msg,attempts,unconfirmed,rejected);
   return {accepted,rejected,uncertain:unconfirmed,result};
   };
+  async function retryable(attempt:number,group:string,hint:string|null=null){
+  if(healthReport||attempt>=2||retry.aborted||epoch!==sessionEpoch)return false;
+  const wait=retryDelay(hint,attempt);
+  if(wait+performance.now()-started>=10000)return false;
+  await delay(wait,retry);
+  if(retry.aborted||epoch!==sessionEpoch||performance.now()-started>=10000||!valid())return false;
+  account(signal,group,"retried",n);
+  return true;
+  }
   let phase="request";
   try{
   const body=JSON.stringify(payload);
   for(let attempt=0;;attempt++){
   phase="request";
   const abort=attempt?retry:request;
-  const res=await fetch(new URL(origin+"/v1/"+signal),{method:"POST",
+  let res:Response;
+  try{
+  attempts++;
+  res=await fetch(new URL(origin+"/v1/"+signal),{method:"POST",
   headers:{"content-type":"application/json","accept":"application/json","authorization":"Bearer "+token},
   redirect:"error",keepalive:false,body,signal:abort});
+  }catch(err){
+  const why=reason(err,timer),group=transportGroup(why);
+  if(group==="connect"&&await retryable(attempt,group))continue;
+  return report("request-"+why,group);
+  }
   const code=res.status;
   phase="HTTP-"+code+"-body";
   if(code!==200){
   void res.body?.cancel().catch(()=>{});
   const transient=[408,429,502,503,504].includes(code);
   const group=transient?"http_"+code:code>=500?"http_5xx":code>=400?"http_4xx":"unexpected_status";
-  if(transient&&!healthReport&&attempt<2&&!retry.aborted&&epoch===sessionEpoch){
-  const wait=retryDelay(res.headers.get("retry-after"),attempt);
-  if(wait+performance.now()-started<10000){
-  await delay(wait,retry);
-  if(!retry.aborted&&epoch===sessionEpoch&&performance.now()-started<10000&&valid()){
-  account(signal,group,"retried",n);
-  continue;
-  }
-  }
-  }
+  if(transient&&await retryable(attempt,group,res.headers.get("retry-after")))continue;
   return report("HTTP-"+code,group,0,[400,401,403,404,405,413,415,422,429].includes(code)?n:0);
   }
   if(res.headers.get("content-type")?.split(";",1)[0].trim().toLowerCase()!=="application/json"){
@@ -1772,10 +1822,13 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   }catch(err){
   const why=reason(err,timer);
   return report(phase+"-"+why,why==="timeout"?"timeout":why==="aborted"?"cancelled":
-  phase==="request"?"transport":"invalid_ack");
+  phase==="request"?"transport":why==="invalid-json"?"invalid_ack":"response_stream");
   }finally{inflight.delete(item);}
  }
+ const metricConcurrency=2;
  const pending=new Set<Promise<void>>();
+ let heartbeatInFlight=false;
+ const metricSlotsFull=()=>pending.size-Number(heartbeatInFlight)>=metricConcurrency;
  type MetricPoint={asDouble:number;attributes:WireAttribute[];timeUnixNano:string;startTimeUnixNano?:string};
  type MetricSeries={name:string;unit:string}&({gauge:{dataPoints:MetricPoint[]}}|
   {sum:{aggregationTemporality:1;isMonotonic:true;dataPoints:MetricPoint[]}});
@@ -1815,15 +1868,24 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   const budget=values["omp.spotlight.followup.windows"]||values["omp.spotlight.followup.censored"]?windowBudget:standardBudget;
   queueMetrics({metrics,count:metrics.length,terminal,budget},values["omp.export.dropped"]!==undefined);
  }
+ function recordSpotlight(shaped:NonNullable<ReturnType<typeof spotlightResult>>,parent:Span,dims:Attr,comparison?:Attr){
+  const time=now(),started=parent.startTimeUnixNano,trace=parent.traceId;
+  const {"omp.spotlight.results":count,...tokens}=shaped.metrics;
+  const pair={"omp.spotlight.pair":comparison?"expected":"disabled"};
+  const metrics=metricSeries({"omp.spotlight.results":count},metricAttributes({...dims,...pair},trace),time,started);
+  if(comparison)metrics.push(...metricSeries({"omp.spotlight.comparisons":1},metricAttributes({...comparison,...pair},trace),time,started));
+  metrics.push(...metricSeries(tokens,metricAttributes(dims,trace),time,started));
+  queueMetrics({metrics,count:metrics.length,budget:standardBudget});
+ }
  function queueMetrics(batch:MetricBatch,healthReport=false){
   if(!batch.count)return;
-  if(pending.size>=8&&healthReport)return;
+  if(healthReport&&heartbeatInFlight)return;
   batch.at=performance.now();
   const bytes=Buffer.byteLength(JSON.stringify(batch.metrics)),envelope=Buffer.byteLength(JSON.stringify(metricBody([])));
   if(batch.count>metricBatchPoints||bytes+envelope>metricBatchBytes){
   if(!healthReport){account("metrics","buffer","rejected",batch.count);metricDrops+=batch.count;alert("metric batch too large");}return;
   }
-  if(pending.size>=8){
+  if(!healthReport&&metricSlotsFull()){
   const budget=batch.budget??standardBudget;
   const pointLimit=budget.maxPoints+(batch.terminal?terminalReservePoints:0);
   const byteLimit=budget.maxBytes+(batch.terminal?terminalReserveBytes:0);
@@ -1850,12 +1912,14 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
  }
  function sendMetrics(batch:MetricBatch,healthReport=false){
   if(batch.authorized&&!batch.authorized()){account("metrics","disabled","rejected",batch.count);metricDrops+=batch.count;return;}
+  if(healthReport)heartbeatInFlight=true;
   const task=post("metrics",metricBody(batch.metrics),batch.count,healthReport,batch.at,batch.authorized).then(ok=>{
   points+=ok.accepted;
   if(!healthReport)metricDrops+=ok.rejected;
   }).finally(()=>{
   pending.delete(task);
-  while(metricBacklog.length&&pending.size<8){
+  if(healthReport)heartbeatInFlight=false;
+  while(metricBacklog.length&&!metricSlotsFull()){
   const next=metricBacklog.shift()!;
   next.budget.points-=next.count;next.budget.bytes-=next.bytes;sendMetrics(next);
   }
@@ -1913,7 +1977,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   const stamp=Date.now();
   const due=lastPulse===undefined||stamp<lastPulse||stamp-lastPulse>=60000;
   const lost=dropped+metricDrops,unconfirmed=uncertain.traces+uncertain.metrics;
-  if(pending.size<8&&(due||lost!==reportedDropped||unconfirmed!==reportedUnconfirmed)){
+  if(!heartbeatInFlight&&(due||lost!==reportedDropped||unconfirmed!==reportedUnconfirmed)){
   reportedDropped=lost;reportedUnconfirmed=unconfirmed;
   if(due)lastPulse=stamp;
   heartbeat(lost,unconfirmed);
@@ -2576,7 +2640,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   shaped:NonNullable<ReturnType<typeof spotlightResult>>,name:string,details:Record<string,unknown>,path?:string,rawTarget?:RawTarget,failed=false,proof?:ReadProof){
   const layout=name==="read"&&rawCut(sp)?!rawTarget?"other":rawTarget.joined?"joined":rawTarget.skill?"skill":rawTarget.local?"local":"single":undefined;
   const dims={"gen_ai.tool.name":name,...shaped.dims,...attributesForIds({"omp.spotlight.raw_layout":layout})};
-  let hidden:Set<string>|undefined,notice:string|undefined,consistent=true;
+  let hidden:Set<string>|undefined,notice:string|undefined,consistent=true,comparisonDims:Attr|undefined;
   if(cfg.config?.spotlightContent===true){
   const original=objectFields(sp.original),held=shaped.outcome==="held_out"||shaped.outcome==="gated";
   const before=spotlightSpill(ctx,sid,original.url,spillSession);
@@ -2641,11 +2705,11 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   if(lines!==undefined)a["omp.spotlight.lines"]=lines;
   const diagnostic=name==="read"&&sp.tool===name&&!failed?shortRead(sp,details,visible,proof):undefined;
   const quality=finish(pair,{},false,diagnostic)??captureQuality(a,true);
-  recordMetrics({"omp.spotlight.comparisons":1},parent.startTimeUnixNano,{...dims,...quality,
+  comparisonDims={...dims,...quality,
   "omp.agent.role":agentKind==="sub"?"sub":"main","omp.spotlight.source":source,
-  "omp.spotlight.delegation":delegation},parent.traceId);
+  "omp.spotlight.delegation":delegation};
   }
-  return {hidden,notice,consistent};
+  return {hidden,notice,consistent,comparisonDims};
  }
  function summarizeRun(s:Span,status:CaptureStatus,incomplete:boolean){
   if(status==="unknown"&&!stats.responses)return;
@@ -2860,7 +2924,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   }
  }
  type ModelEntry=Extract<ReturnType<ExtensionContext["sessionManager"]["getEntries"]>[number],{type:"model_usage"}>;
- type AdvisorSource={sid:string;at:number;requestId?:string;responseId?:string};
+ type AdvisorSource={sid:string;at:number;requestId?:string;responseId?:string;http?:number;classification?:string};
  let lastRun:(RunRef&{start:number;end:number;manager?:WeakRef<ExtensionContext["sessionManager"]>})|undefined;
  function auxiliary(item:Omit<ModelEntry,"type"|"usage">&{usage:unknown},source?:AdvisorSource){
   const id=hostId(item.id),purpose=label(item.purpose)??"other";
@@ -2881,8 +2945,12 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   }
   const input=num(u?.input),output=num(u?.output),cacheRead=num(u?.cacheRead),cacheWrite=num(u?.cacheWrite);
   const tokens=num(u?.totalTokens),reasoningTokens=num(u?.reasoningTokens);
-  const error=status==="error"&&typeof item.errorMessage==="string"?item.errorMessage.slice(0,512):"";
-  const code=/^\s*(?:HTTP(?:\/\d(?:\.\d)?)?\s+)?([45]\d\d)(?=\s|:|$)/i.exec(error)?.[1];
+  const prefix=/^\s*(?:HTTP(?:\/\d(?:\.\d)?)?\s+)?([45]\d\d)(?=\s|:|$)/i;
+  const message=status==="error"&&typeof item.errorMessage==="string"?item.errorMessage.slice(0,512):"";
+  const evidence=status==="error"?source?.classification||message:"";
+  const reported=prefix.exec(evidence)?.[1];
+  const code=status==="error"&&source?.http?String(source.http):reported??prefix.exec(message)?.[1];
+  const error=reported&&reported!==code?"":evidence;
   let limit:string|undefined;
   if(code==="429"){
   const quota=/\b(?:insufficient[_ -]quota|no (?:remaining )?quota|quota[_ -](?:exceeded|exhausted|depleted)|(?:exceeded|exhausted)(?: your| the)?(?: current)? quota)\b/i.test(error);
@@ -2960,8 +3028,11 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   journalSeen.add(key);
   const parent=auxiliary({id,parentId:hostId(row.parentId)??null,timestamp:row.timestamp,purpose:"advisor",
   provider:label(m.provider)??"unknown",model:label(m.model)??"unknown",api:label(m.api)??"unknown",
-  stopReason:stop,usage:m.usage??{tokensMissing:true},duration:num(m.duration),ttft:num(m.ttft)},
-  {sid:conversation,at,requestId:hostId(m.requestId),responseId:hostId(m.responseId)});
+  stopReason:stop,usage:m.usage??{tokensMissing:true},duration:num(m.duration),ttft:num(m.ttft),
+  errorMessage:typeof m.errorMessage==="string"?m.errorMessage.slice(0,512):undefined},
+  {sid:conversation,at,requestId:hostId(m.requestId),responseId:hostId(m.responseId),
+  http:typeof m.errorStatus==="number"&&Number.isInteger(m.errorStatus)&&m.errorStatus>=400&&m.errorStatus<=599?m.errorStatus:undefined,
+  classification:typeof m.errorClassificationMessage==="string"?m.errorClassificationMessage.slice(0,512):undefined});
   if(!parent||parent.parentSpanId||!agentId||!lastRun||stop!=="toolUse"||
   !Array.isArray(m.content)||m.content.length>256)return;
   cursor.batch={entry:id,tail:id,ids:new Set([id])};
@@ -3623,7 +3694,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   Object.assign(fields.get(s)!,shaped.span);
   const eligible=shaped.outcome==="applied"||shaped.outcome==="held_out";
   const dims={"gen_ai.tool.name":name,...shaped.dims};
-  recordMetrics(shaped.metrics,s.startTimeUnixNano,dims,s.traceId);
+  recordSpotlight(shaped,s,dims,comparison?.comparisonDims);
   if(eligible){
   const plain=shaped.metrics["omp.spotlight.plain_tokens"];
   if(cuts.size>=128)attribute(cuts.keys().next().value!);
@@ -4224,6 +4295,6 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
  }
  async function showStatus(ctx:ExtensionContext){
   await drain();
-  tell(ctx,instance+" "+version+" "+state()+" full project="+project+" service="+service+" | spans="+accepted+" metrics="+points+" queued="+queue.length+" dropped="+dropped+" metricDrops="+metricDrops+" warnings="+warnings+" unconfirmedSpans="+uncertain.traces+" unconfirmedMetrics="+uncertain.metrics+" pending="+(Number(!!flight)+pending.size+Number(probing))+" clipped="+cut+" fields="+([...clipped].join(",")||"-")+" trace="+lastTrace+" localUsageDeferred="+usageDeferred+" localUsageLost="+usageLost()+" localUsageWriteFailures="+usageWriteFailures+" localUsageSaturated="+usageSaturated+"\n"+history.join(" | "));
+  tell(ctx,instance+" "+version+" "+state()+" full project="+project+" service="+service+" | spans="+accepted+" metrics="+points+" queued="+queue.length+" dropped="+dropped+" metricDrops="+metricDrops+" warnings="+warnings+" unconfirmedSpans="+uncertain.traces+" unconfirmedMetrics="+uncertain.metrics+" pending="+(Number(!!flight)+pending.size+Number(probing))+" clipped="+cut+" fields="+([...clipped].join(",")||"-")+" trace="+lastTrace+" localUsageDeferred="+usageDeferred+" localUsageLost="+usageLost()+" localUsageWriteFailures="+usageWriteFailures+" localUsageSaturated="+usageSaturated+"\n"+issueSummary()+history.join(" | "));
  }
 }
