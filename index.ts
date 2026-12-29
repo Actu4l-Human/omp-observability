@@ -642,28 +642,41 @@ function readBounds(details:Record<string,unknown>,sp:Record<string,unknown>):Bo
  return result;
 }
 type RawTarget={file:string;selector:string;first:number;last?:number;skill?:boolean;local?:boolean;snapshot?:string;
- joined?:number;priorRows?:number;ranges?:Bounds[];canonical?:string;inputMismatch?:boolean};
+ joined?:number;priorRows?:number;ranges?:Bounds[];canonical?:string;folded?:boolean;inputMismatch?:boolean};
 function rawReadTarget(path:string):RawTarget|undefined{
  const input=path.trim();
  if(input.includes(",")){
-  const list=/^([^;,\r\n]+?):((?:raw:)?\d[^;\r\n]*)$/i.exec(input);
+  const list=/^([^;,\r\n]+?):((?:raw:)?L?\d[^;\r\n]*)$/i.exec(input);
   if(!list||list[2].length>1024||list[1].replace(/^[a-z]:[\\/]/i,"").includes(":"))return;
   const [,file,selector]=list,ranges:Bounds[]=[];
-  let end=0,joined=0,priorRows=0,raw=false;
-  for(const span of selector.split(",")){
-  const pair=/^(raw:)?([1-9]\d{0,8})-([1-9]\d{0,8})(:raw)?$/i.exec(span);
-  if(!pair||pair[1]&&pair[4])return;
-  const first=Number(pair[2]),last=Number(pair[3]);
+  const chunks:string[]=[];
+  const folded=/,:|\d:\d/.test(selector);
+  let listText=selector,canonical="";
+  if(folded){
+  const pre=/^raw:/i.test(selector),post=/:raw$/i.test(selector);
+  if(pre===post)return;
+  listText=selector.slice(pre?4:0,post?-4:undefined).replace(/,:/g,",")
+  .replace(/(^|,)(\d+):(?=\d+(?:,|$))/g,"$1$2-");
+  if(listText.includes(":"))return;
+  canonical=pre?selector.slice(0,4)+listText:listText+selector.slice(-4);
+  }
+  let end=0,joined=0,priorRows=0,raw=folded;
+  for(const span of listText.split(",")){
+  const pair=/^(raw:)?(L?([1-9]\d{0,8})(?:(\.\.|[-+])L?([1-9]\d{0,8}))?)(:raw)?$/i.exec(span);
+  if(!pair||pair[1]&&pair[6])return;
+  const first=Number(pair[3]),rhs=Number(pair[5]);
+  const last=!pair[4]?first:pair[4]==="+"?first+rhs-1:rhs;
   if(first<=end+(end?1:0)||last<first)return;
-  raw||=!!(pair[1]||pair[4]);
+  raw||=!!(pair[1]||pair[6]);
+  chunks.push(pair[2]);
   priorRows=joined;
   end=last;joined+=last-first+1;
   if(joined>3000)return;
   ranges.push({first,last});
   }
   if(!raw||ranges.length<2)return;
-  const canonical=ranges.map(r=>r.first+"-"+r.last).join(",")+":raw";
-  return {file,selector,first:1,joined,priorRows,ranges,canonical};
+  canonical||=chunks.join(",")+":raw";
+  return {file,selector,first:1,joined,priorRows,ranges,canonical,folded};
  }
  const m=/^([^;,\r\n]+?)(?::raw(?::([L\d.+-]+))?|:([L\d.+-]+):raw)$/i.exec(input);
  if(!m)return;
@@ -720,7 +733,7 @@ function intersects(a:Bounds[],b:Bounds[]){
  }
  return false;
 }
-const hostFormats:Record<string,string>={"19.8.6":"base","19.8.7":"base","19.8.8":"base","19.8.9":"base","19.8.10":"simple","19.8.11":"legacy","19.8.12":"legacy","19.8.13":"target","19.8.14":"target","19.8.15":"target"};
+const hostFormats:Record<string,string>={"19.8.6":"base","19.8.7":"base","19.8.8":"base","19.8.9":"base","19.8.10":"simple","19.8.11":"legacy","19.8.12":"legacy","19.8.13":"target","19.8.14":"target","19.8.15":"target","19.8.16":"target"};
 function hostFormat(host?:string){
  return host&&Object.hasOwn(hostFormats,host)?hostFormats[host]:undefined;
 }
@@ -740,7 +753,7 @@ function rawReadWindow(details:Record<string,unknown>,sp:Record<string,unknown>,
   !proof||proof.exact!==readDigest(visible)))return;
  if((whole||target.local)&&(!(early||recent)||meta.truncation!==undefined||sp.plainChars!==sp.inChars||sp.cappedChars!==undefined))return;
  if(joined){
-  if(target.inputMismatch||(early?details.readTarget!==undefined:!split)||!fileProof||
+  if(target.inputMismatch||(early?target.folded||details.readTarget!==undefined:!split)||!fileProof||
   !proof||proof.exact!==readDigest(visible))return;
   if(!held&&!retained)return {missing:"raw_ranges_unavailable",
   ranges:proof.expected===sp.outChars&&joinedHead(target,sp,visible)?[]:undefined};
@@ -812,7 +825,7 @@ function rawReadWindow(details:Record<string,unknown>,sp:Record<string,unknown>,
  return {text};
 }
 
-function mappedBashBody(sp:Record<string,unknown>,raw:string|undefined,visible:string,proof:ReadProof){
+function mappedBashBody(sp:Record<string,unknown>,raw:string|undefined,visible:string,proof:ReadProof,exit:unknown){
  const o=objectFields(sp.original),map=o.map,kept=o.kept,n=num(o.lines),end=num(sp.outChars);
  if(!raw||!proof||!end||end!==proof.expected||proof.exact!==readDigest(visible)||
   sp.holdout||sp.gated||sp.cappedTokens!==undefined||sp.inChars!==raw.length||o.windows!==undefined||
@@ -822,7 +835,8 @@ function mappedBashBody(sp:Record<string,unknown>,raw:string|undefined,visible:s
   sp.steps.some(k=>k!=="lines"&&k!=="window"&&k!=="seen"))return false;
  const body=visible.slice(0,end).split("\n",map.length+1),rows=raw.split("\n",n+1);
  if(rows.length!==n||body.length!==map.length||map[0]!==null||map.at(-1)!==null||
-  body[0]!=="[exit code 0]"||body.at(-1)!=="[cut: "+o.url+"]")return false;
+  proof.failedExit!==(nonzeroExit(exit)?exit:undefined)||
+  body[0]!=="[exit code "+(nonzeroExit(exit)?exit:0)+"]"||body.at(-1)!=="[cut: "+o.url+"]")return false;
  let next=1,range=0;
  for(let i=1;i<map.length-1;i++){
   const x=map[i],line=body[i],pair=kept[range];
@@ -951,6 +965,8 @@ function deliveryNotice(cwd:string,name:string,details:Record<string,unknown>,sp
   notes.push("[timeout clamped: "+requested+"s → "+timeout+"s]");
   }
   const prefix=notes.length?"\n\n"+notes.join("\n")+"\n":"\n\n";
+  if(failed&&details.backgroundJobs===undefined&&details.async===undefined&&
+  tail===prefix+"[ended by exit/errexit]\n[next call: set -e off]")return "shell_compound";
   if(!failed&&tail.startsWith(prefix)){
   const rest=tail.slice(prefix.length).split("\n");
   let kind:string|undefined;
@@ -1123,7 +1139,7 @@ function formattedRead(proof:ReadProof,visible:string,source:unknown){
  body+=visible.slice(prior);
  if(readDigest(body)===proof.exact)return body;
 }
-function readProof(text:string,expected?:number,controls=false){
+function readProof(text:string,expected?:number,controls=false,failedExit?:number){
  if(!text||text.length>262144)return;
  let end=text.length;
  while(end&&(text[end-1]==="\r"||text[end-1]==="\n"))end--;
@@ -1133,7 +1149,7 @@ function readProof(text:string,expected?:number,controls=false){
  if(expected&&Number.isSafeInteger(expected)&&expected<text.length){
   for(const loss of [2,5])if(expected>loss)prefix.set(expected-loss,readDigest(text.slice(0,expected-loss)));
  }
- return {units:text.length,expected,cuts:controls?controlCuts(text,expected):undefined,exact:readDigest(text),normalized:readDigest(normalizeBreaks(text)),prefix,
+ return {units:text.length,expected,failedExit,cuts:controls?controlCuts(text,expected):undefined,exact:readDigest(text),normalized:readDigest(normalizeBreaks(text)),prefix,
   breaks:final?readDigest(body):undefined,lf:crlf?readDigest(text.replaceAll("\r\n","\n")):undefined,
   both:final&&crlf?readDigest(body.replaceAll("\r\n","\n")):undefined};
 }
@@ -1297,6 +1313,18 @@ const stopLabels=["stop","length","toolUse","error","aborted"] as const;
 type StopLabel=typeof stopLabels[number];
 const stopLabel=(v:unknown):v is StopLabel=>stopLabels.some(s=>s===v);
 type CaptureStatus="ok"|"error"|"aborted"|"unknown";
+const httpPrefix=/^\s*(?:HTTP(?:\/\d(?:\.\d)?)?\s+)?([45]\d\d)(?=\s|:|$)/i;
+function accessReason(provider:string|undefined,value:unknown){
+ if(provider==="omniroute"&&typeof value==="string"&&value.length<=512){
+  const status=httpPrefix.exec(value);
+  try{
+  const body=JSON.parse(status?value.slice(status[0].length).replace(/^\s*:/,""):value);
+  if((!status||status[1]==="403")&&body?.type==="error"&&body.error?.type==="permission_error"&&
+  body.error.code==="blocked_by_key_policy")return "key_policy";
+  }catch{}
+ }
+ return "forbidden";
+}
 const responseStatus=(stop:unknown):CaptureStatus=>stop==="error"||stop==="aborted"?stop:stopLabel(stop)?"ok":"unknown";
 const isFailure=(status:CaptureStatus)=>status==="error"||status==="aborted";
 type UsageEvent={
@@ -1955,7 +1983,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   const rate=name.endsWith("tokens_per_second");
   const unit=rate?"{token}/s":name.endsWith("_ms")?"ms":name.includes("usd")?"USD":name.includes("tokens")&&!name.endsWith(".missing")?"{token}":"1";
   const price=response?.["omp.cache.price_source"];
-  const tags=response&&name==="omp.llm.responses"?attributes.concat(attrs(response)):
+  const tags=response&&(name==="omp.llm.responses"||name==="omp.auxiliary.calls")?attributes.concat(attrs(response)):
   price&&["omp.cache.read_miss","omp.cache.baseline_usd","omp.cache.charges_usd"].includes(name)
   ?attributes.concat(attrs({"omp.cache.price_source":price})):attributes;
   const point={asDouble:value,attributes:tags,timeUnixNano:time};
@@ -2829,7 +2857,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   if(!consistent)notice=undefined;
   if(testedDelivery&&name==="bash"&&sp.tool===name&&a["omp.spotlight.delivery_change"]==="candidate_footer"&&
   a["omp.spotlight.delivery_stage"]==="at_result"&&typeof details.wallTimeNoticeEmitted==="boolean"&&
-  mappedBashBody(sp,before.text,visible,proof))a["omp.spotlight.delivery_change"]="mapped_body";
+  mappedBashBody(sp,before.text,visible,proof,details.exitCode))a["omp.spotlight.delivery_change"]="mapped_body";
   if(notice)a["omp.spotlight.delivery_notice"]=notice;
   if(name==="read"&&sp.tool===name&&conflictWindow(details,sp,before.text,visible))a["omp.spotlight.source_notice"]="conflict";
   if(!raw&&(held||shaped.outcome==="applied"))a["omp.spotlight.original_missing_reason"]=display?.missing??before.reason??"empty_artifact";
@@ -2917,6 +2945,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   "omp.agent.role":agentKind==="sub"?"sub":"main","omp.input.source":a["omp.input.source"],
   "omp.input.capture":quality?.["omp.input.capture"]??"buffer_full",
   "omp.input.reason":quality?.["omp.input.reason"]??"queue_limit","omp.output.kind":a["omp.output.kind"],
+  ...(a["omp.response.access_reason"]?{"omp.response.access_reason":a["omp.response.access_reason"]}:{}),
   ...(a["omp.response.failure"]?{"omp.response.failure":a["omp.response.failure"]}:{}),
   "omp.cache.price_source":a["omp.cache.price_source"],
   ...(a["omp.input.notice"]?{"omp.input.notice":a["omp.input.notice"]}:{})});
@@ -3021,6 +3050,19 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   const n=num(value);
   if(n!==undefined)attrs["omp.spotlight."+k]=n;
   }
+  const causes=new Map<string,number>();
+  let remaining=failures;
+  for(const [cause,value] of Object.entries(objectFields(r.failureCauses)).slice(0,8)){
+  if(!remaining)break;
+  const count=num(value);
+  if(!count||!Number.isSafeInteger(count)||count>remaining)continue;
+  const known=/^(?:timeout|no_credential|transport|bad_reply|rate_limited|policy|payload_too_large|waitlisted|forbidden|http_[45]\d{2})$/.test(cause);
+  const key=known?cause:"other";
+  causes.set(key,(causes.get(key)??0)+count);
+  remaining-=count;
+  }
+  if(remaining)causes.set("unknown",remaining);
+  if(failures)attrs["omp.spotlight.failure_cause"]=causes.size===1?[...causes.keys()][0]:"mixed";
   const q:Shape={call,name:dims["gen_ai.tool.name"],at,started,ms:num(d.ms),scoring,attrs,trace,
   rerank:!!(calls||failures),failed:failures>0};
   if(call&&why==="missing_parent"&&armedAt&&lastRun&&at>=lastRun.end&&at<=Date.now()+1000&&
@@ -3051,16 +3093,8 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   if(!calls&&!failures)return;
   emit({"omp.spotlight.rank.calls":calls,"omp.spotlight.rank.tokens":num(r.tokens),
   "omp.spotlight.rank.cost_usd":num(r.costUsd),"omp.spotlight.rank.duration_ms":num(r.ms)},dims);
-  let remaining=failures;
-  for(const [cause,value] of Object.entries(objectFields(r.failureCauses)).slice(0,8)){
-  if(!remaining)break;
-  const count=num(value);
-  if(!count||!Number.isSafeInteger(count)||count>remaining)continue;
-  const known=/^(?:timeout|no_credential|transport|bad_reply|rate_limited|policy|payload_too_large|waitlisted|forbidden|http_[45]\d{2})$/.test(cause);
-  emit({"omp.spotlight.rank.failures":count},{...dims,"omp.spotlight.failure_cause":known?cause:"other"});
-  remaining-=count;
-  }
-  if(remaining)emit({"omp.spotlight.rank.failures":remaining},{...dims,"omp.spotlight.failure_cause":"unknown"});
+  for(const [cause,count] of causes)
+  emit({"omp.spotlight.rank.failures":count},{...dims,"omp.spotlight.failure_cause":cause});
   }else if(kind==="spotlight:find"){
   const dims={"gen_ai.tool.name":"find","omp.spotlight.use":"find","omp.spotlight.rank.price":priceEvidence(d.spotlightCostUsd)};
   emit({"omp.spotlight.rank.calls":1,"omp.spotlight.rank.tokens":num(d.spotlightTokens),
@@ -3104,12 +3138,12 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   }
   const input=num(u?.input),output=num(u?.output),cacheRead=num(u?.cacheRead),cacheWrite=num(u?.cacheWrite);
   const tokens=num(u?.totalTokens),reasoningTokens=num(u?.reasoningTokens);
-  const prefix=/^\s*(?:HTTP(?:\/\d(?:\.\d)?)?\s+)?([45]\d\d)(?=\s|:|$)/i;
-  const message=status==="error"&&typeof item.errorMessage==="string"?item.errorMessage.slice(0,512):"";
+  const message=status==="error"&&typeof item.errorMessage==="string"?item.errorMessage.slice(0,513):"";
   const evidence=status==="error"?source?.classification||message:"";
-  const reported=prefix.exec(evidence)?.[1];
-  const code=status==="error"&&source?.http?String(source.http):reported??prefix.exec(message)?.[1];
-  const error=reported&&reported!==code?"":evidence;
+  const reported=httpPrefix.exec(evidence)?.[1];
+  const code=status==="error"&&source?.http?String(source.http):reported??httpPrefix.exec(message)?.[1];
+  const detail=reported&&reported!==code?"":evidence;
+  const error=detail.slice(0,512);
   let limit:string|undefined;
   if(code==="429"){
   const quota=/\b(?:insufficient[_ -]quota|no (?:remaining )?quota|quota[_ -](?:exceeded|exhausted|depleted)|(?:exceeded|exhausted)(?: your| the)?(?: current)? quota)\b/i.test(error);
@@ -3119,7 +3153,8 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   const outcome=code==="429"?(limit==="quota"?"quota":"rate_limited"):status;
   const dims:Attr={"omp.usage.purpose":purpose,"gen_ai.provider.name":provider,"gen_ai.request.model":model,"omp.usage.outcome":outcome};
   if(limit)dims["omp.usage.limit_reason"]=limit;
-  const a:Attr={...dims,"omp.entry.id":id,"gen_ai.operation.name":item.judgment?"judgment":"chat","omp.stop_reason":stop,
+  const access:Attr=code==="403"?{"omp.response.access_reason":accessReason(provider,detail)}:{};
+  const a:Attr={...dims,...access,"omp.entry.id":id,"gen_ai.operation.name":item.judgment?"judgment":"chat","omp.stop_reason":stop,
   "llm.model_name":model,"llm.provider":provider,
   ...attributesForIds({"omp.entry.parent_id":hostId(item.parentId),"omp.model.role":label(item.role),"omp.api":label(item.api)})};
   if(code)a["http.response.status_code"]=Number(code);
@@ -3145,7 +3180,8 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   a["omp.judgment.cached"]=item.judgment.cached??0;
   }
   if(!source){
-  addText(s,"input.value",item.completion?.prompt);addText(s,"output.value",item.completion?.reply);addText(s,"omp.error",item.errorMessage);
+  addText(s,"input.value",item.completion?.prompt);addText(s,"output.value",item.completion?.reply);
+  if(code!=="403"&&reported!=="403")addText(s,"omp.error",item.errorMessage);
   }
   saveUsage({id,purpose,time:item.timestamp,entryId:id,session:source?.sid??sid,
   agentId:source?"advisor":agentId,parentAgentId:source?agentId:parentAgentId,trace:s.traceId,spanId:s.spanId,
@@ -3155,7 +3191,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   recordMetrics({"omp.auxiliary.calls":1,"omp.auxiliary.cost_usd":usd,"omp.auxiliary.tokens":tokens,
   "omp.auxiliary.cache_read_tokens":cacheRead,"omp.auxiliary.cache_write_tokens":cacheWrite,
   "omp.auxiliary.duration_ms":durationMs,"omp.auxiliary.ttft_ms":ttftMs},s.startTimeUnixNano,
-  {...dims,"omp.usage.start":nativeStart?"native":"unknown"},s.traceId);
+  {...dims,"omp.usage.start":nativeStart?"native":"unknown"},s.traceId,false,access);
   finish(s,a,isFailure(status));
   return s;
  }
@@ -3188,10 +3224,10 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   const parent=auxiliary({id,parentId:hostId(row.parentId)??null,timestamp:row.timestamp,purpose:"advisor",
   provider:label(m.provider)??"unknown",model:label(m.model)??"unknown",api:label(m.api)??"unknown",
   stopReason:stop,usage:m.usage??{tokensMissing:true},duration:num(m.duration),ttft:num(m.ttft),
-  errorMessage:typeof m.errorMessage==="string"?m.errorMessage.slice(0,512):undefined},
+  errorMessage:typeof m.errorMessage==="string"?m.errorMessage.slice(0,513):undefined},
   {sid:conversation,at,requestId:hostId(m.requestId),responseId:hostId(m.responseId),
   http:typeof m.errorStatus==="number"&&Number.isInteger(m.errorStatus)&&m.errorStatus>=400&&m.errorStatus<=599?m.errorStatus:undefined,
-  classification:typeof m.errorClassificationMessage==="string"?m.errorClassificationMessage.slice(0,512):undefined});
+  classification:typeof m.errorClassificationMessage==="string"?m.errorClassificationMessage.slice(0,513):undefined});
   if(!parent||parent.parentSpanId||!agentId||!lastRun||stop!=="toolUse"||
   !Array.isArray(m.content)||m.content.length>256)return;
   const request=hostId(m.requestId);
@@ -3290,7 +3326,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   if(sessionManager)journal(ctx??{sessionManager},false,true);
  }
  function reloadScope(){
-  if(ompVersion!=="19.8.15"||agentKind!=="main"||agentDepth!==0||!sid||!agentId||parentAgentId||sid!==root)return;
+  if((ompVersion!=="19.8.15"&&ompVersion!=="19.8.16")||agentKind!=="main"||agentDepth!==0||!sid||!agentId||parentAgentId||sid!==root)return;
   return digest(JSON.stringify([version,ompVersion,spillScope,project,cfg.cwd,cfg.caps,
   sid,sessionFile,agentId,agentName,agentDepth]));
  }
@@ -3605,7 +3641,9 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   const stop=stopLabel(m.stopReason)?m.stopReason:undefined;
   terminal=turnStop=stop;
   if(stop)a["omp.stop_reason"]=stop;
-  const status=num(m.errorStatus)??httpStatus;
+  const prefix=(v:unknown)=>typeof v==="string"?httpPrefix.exec(v.slice(0,513))?.[1]:undefined;
+  const classified=prefix(m.errorClassificationMessage),textCode=prefix(m.errorMessage);
+  const status=num(m.errorStatus)??httpStatus??(stop==="error"&&(classified??textCode)==="403"?403:undefined);
   terminalHttp=status!==undefined&&Number.isInteger(status)&&status>=400&&status<600?status:undefined;
   if(status!==undefined)a["http.response.status_code"]=status;
   const errorId=num(m.errorId);
@@ -3700,7 +3738,9 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   a["omp.llm.duration_ms"]=durationMs;
   const rate=o!==undefined&&durationMs>0?o*1000/durationMs:undefined;
   if(rate!==undefined)a["omp.llm.tokens_per_second"]=rate;
-  addText(s,"omp.error",m.errorMessage);
+  if(stop==="error"&&terminalHttp===403)
+  a["omp.response.access_reason"]=accessReason(provider,m.errorClassificationMessage||m.errorMessage);
+  else if(status!==403&&classified!=="403"&&textCode!=="403")addText(s,"omp.error",m.errorMessage);
   usage.responses++;
   usage.input+=i??0;usage.output+=o??0;usage.cacheRead+=r??0;usage.cacheWrite+=w??0;
   usage.tokens+=total??0;usage.usd+=cost??0;
@@ -3817,7 +3857,8 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   }
   const expected=num(sp.holdout===true?sp.plainChars:sp.outChars);
   entry.proof=part?.type==="text"&&typeof part.text==="string"?readProof(part.text,expected,
-  entry.name==="read"&&testedDelivery&&!e.isError):undefined;
+  entry.name==="read"&&testedDelivery&&!e.isError,
+  entry.name==="bash"&&e.isError===true?num(objectFields(e.details).exitCode):undefined):undefined;
  });
  listen("tool_execution_end",(e,ctx)=>{
   const entry=tools.get(e.toolCallId);if(!entry)return;
