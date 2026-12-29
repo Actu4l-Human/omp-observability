@@ -416,6 +416,24 @@ function evalExit(details:Record<string,unknown>){
  const cell=objectFields(cells[0]),exit=cell.exitCode;
  if(cell.status==="error"&&!cell.aborted&&!cell.cancelled&&nonzeroExit(exit))return {language:details.language,exit};
 }
+function intercepted(a:Attr,result:Record<string,unknown>){
+ const input=a["input.value"],parts=result.content;
+ if(a["omp.truncated"]||typeof input!=="string"||!input.startsWith("{")||
+  result.isError===false||!Array.isArray(parts)||parts.length!==1||parts[0]?.type!=="text")return;
+ const text=parts[0].text,cmd=JSON.parse(input).command;
+ if(typeof cmd!=="string"||!cmd.trim()||typeof text!=="string")return;
+ const prefix='Tool "bash" is blocked by tool policy.\nReason: Use the \x60',suffix="\n\nOriginal command: "+cmd;
+ if(!text.startsWith(prefix)||!text.endsWith(suffix)||text.length>prefix.length+suffix.length+256)return;
+ const reason=text.slice(prefix.length,-suffix.length);
+ const edit=". It provides diff preview and fuzzy matching.";
+ for(const [tool,rule] of [
+  ["read","cat/head/tail. It provides better context and handles binary files."],
+  ["grep","grep/rg. It respects .gitignore and provides structured output."],
+  ["glob","find/fd. It respects .gitignore and is faster for glob patterns."],
+  ["edit","sed -i"+edit],["edit","perl -i"+edit],["edit","awk -i inplace"+edit],
+  ["write","echo/cat redirection. It handles encoding and provides confirmation. \x60write\x60 replaces the whole file; to append to an existing file, use \x60edit\x60 to insert after its last line."]
+ ])if(reason===tool+"\x60 tool instead of "+rule)return tool;
+}
 function foregroundFailure(raw:unknown){
  const d=objectFields(raw),code=d.exitCode,j=objectFields(d.async);
  const evidence=(bucket:string,cause="unknown")=>({"omp.bash.evidence":bucket,"omp.tool.failure_cause":cause});
@@ -623,27 +641,37 @@ function readBounds(details:Record<string,unknown>,sp:Record<string,unknown>):Bo
  if(original.start!==undefined&&lines!==undefined&&!agree(original.start,Number(original.start)+lines-1))return;
  return result;
 }
-type RawTarget={file:string;selector:string;first:number;last?:number;skill?:boolean;local?:boolean;snapshot?:string;joined?:number;priorRows?:number;inputMismatch?:boolean};
+type RawTarget={file:string;selector:string;first:number;last?:number;skill?:boolean;local?:boolean;snapshot?:string;
+ joined?:number;priorRows?:number;ranges?:Bounds[];canonical?:string;inputMismatch?:boolean};
 function rawReadTarget(path:string):RawTarget|undefined{
- const m=/^([^;,\r\n]+?)(?::raw(?::([L\d.+,-]+))?|:([L\d.+,-]+):raw)$/i.exec(path.trim());
+ const input=path.trim();
+ if(input.includes(",")){
+  const list=/^([^;,\r\n]+?):((?:raw:)?\d[^;\r\n]*)$/i.exec(input);
+  if(!list||list[2].length>1024||list[1].replace(/^[a-z]:[\\/]/i,"").includes(":"))return;
+  const [,file,selector]=list,ranges:Bounds[]=[];
+  let end=0,joined=0,priorRows=0,raw=false;
+  for(const span of selector.split(",")){
+  const pair=/^(raw:)?([1-9]\d{0,8})-([1-9]\d{0,8})(:raw)?$/i.exec(span);
+  if(!pair||pair[1]&&pair[4])return;
+  const first=Number(pair[2]),last=Number(pair[3]);
+  if(first<=end+(end?1:0)||last<first)return;
+  raw||=!!(pair[1]||pair[4]);
+  priorRows=joined;
+  end=last;joined+=last-first+1;
+  if(joined>3000)return;
+  ranges.push({first,last});
+  }
+  if(!raw||ranges.length<2)return;
+  const canonical=ranges.map(r=>r.first+"-"+r.last).join(",")+":raw";
+  return {file,selector,first:1,joined,priorRows,ranges,canonical};
+ }
+ const m=/^([^;,\r\n]+?)(?::raw(?::([L\d.+-]+))?|:([L\d.+-]+):raw)$/i.exec(input);
  if(!m)return;
- const file=m[1],selector=path.trim().slice(file.length+1),range=m[2]??m[3];
+ const file=m[1],selector=input.slice(file.length+1),range=m[2]??m[3];
  const skill=/^skill:\/\/[a-zA-Z0-9_@-][\w.@-]*(?:\/[\w.@-]+)*$/.test(file)&&!/(?:^|\/)\.{1,2}(?:\/|$)/.test(file);
  const local=/^local:\/\/[a-zA-Z0-9_-]{1,180}\.md$/.test(file);
  if(!skill&&!local&&file.replace(/^[a-z]:[\\/]/i,"").includes(":"))return;
  if(!range)return {file,selector,first:1,skill,local};
- if(range.includes(",")){
-  if(skill||local||range.length>1024)return;
-  let end=0,joined=0,priorRows=0;
-  for(const span of range.split(",")){
-  const pair=/^([1-9]\d{0,8})-([1-9]\d{0,8})$/.exec(span);
-  if(!pair||Number(pair[1])<=end+(end?1:0)||Number(pair[2])<Number(pair[1]))return;
-  priorRows=joined;
-  end=Number(pair[2]);joined+=end-Number(pair[1])+1;
-  if(joined>3000)return;
-  }
-  return {file,selector,first:1,joined,priorRows};
- }
  const bounds=/^L?(\d+)(\.\.|[-+])(?:L?(\d+))?$/i.exec(range);
  if(!bounds)return;
  const first=Number(bounds[1]),count=bounds[2]==="+";
@@ -659,7 +687,39 @@ function noteProof(d:Record<string,unknown>,file:string,root?:string){
   !Number.isSafeInteger(dc.startLine)||!Number.isSafeInteger(d.totalLines))return;
  return readDigest(d.resolvedPath+"\0"+dc.startLine+":"+d.totalLines+"\0"+dc.text);
 }
-type RawWindow={text?:string;candidate?:string;missing?:"raw_ranges_unavailable"};
+type RawWindow={text?:string;candidate?:string;missing?:"raw_ranges_unavailable";ranges?:Bounds[]};
+function joinedProof(d:Record<string,unknown>,sp:Record<string,unknown>){
+ const meta=objectFields(d.meta),src=objectFields(meta.source),o=objectFields(sp.original),target=objectFields(d.readTarget);
+ if(!rawCut(sp)||d.raw!==true||d.rowPrefixes!==false||d.displayContent!==undefined||
+  d.displayReadTargets!==undefined||meta.truncation!==undefined||src.type!=="path"||
+  typeof src.value!=="string"||src.value.length>4096||!isAbsolute(src.value)||
+  d.resolvedPath!==undefined&&d.resolvedPath!==src.value||
+  d.readTarget!==undefined&&[target.path,target.sel].some(v=>typeof v!=="string"||v.length>4096)||
+  sp.original!==undefined&&(typeof o.url!=="string"||o.url.length>32||
+  o.shapedUrl!==undefined&&(typeof o.shapedUrl!=="string"||o.shapedUrl.length>32))||
+  ![sp.inChars,sp.outChars,sp.plainChars].every(Number.isSafeInteger))return;
+ return readDigest(JSON.stringify([src.value,target.path,target.sel,o.url,o.shapedUrl,
+  sp.inChars,sp.outChars,sp.plainChars,sp.holdout===true]));
+}
+function joinedHead(target:RawTarget,sp:Record<string,unknown>,visible:string){
+ const input=num(sp.inChars),at=visible.lastIndexOf("\n");
+ if(!target.joined||!input||!Number.isSafeInteger(input)||input<=12000||input>4*1024*1024||
+  visible.length!==sp.outChars||visible.length>=input||at<1||sp.request!==undefined)return false;
+ const tail=visible.slice(at+1);
+ const m=/^\[:raw truncated at 12000 chars: lines 1-([1-9]\d{0,3}) of 1-([1-9]\d{0,3}) shown verbatim\. Read on with (.+):([1-9]\d{0,3})-([1-9]\d{0,3}):raw\.\]$/.exec(tail);
+ if(!m||m[3]!==target.file)return false;
+ const shown=Number(m[1]),total=Number(m[2]),next=Number(m[4]),last=Number(m[5]);
+ return total>Number(target.priorRows)&&total<=target.joined+1&&shown+1===next&&next<=last&&last<=total&&
+  (at<=12000||shown===1)&&visible.slice(0,at).split("\n",shown+1).length===shown;
+}
+function intersects(a:Bounds[],b:Bounds[]){
+ for(let i=0,j=0;i<a.length&&j<b.length;){
+  if(a[i].last<b[j].first)i++;
+  else if(b[j].last<a[i].first)j++;
+  else return true;
+ }
+ return false;
+}
 const hostFormats:Record<string,string>={"19.8.6":"base","19.8.7":"base","19.8.8":"base","19.8.9":"base","19.8.10":"simple","19.8.11":"legacy","19.8.12":"legacy","19.8.13":"target","19.8.14":"target","19.8.15":"target"};
 function hostFormat(host?:string){
  return host&&Object.hasOwn(hostFormats,host)?hostFormats[host]:undefined;
@@ -670,8 +730,7 @@ function rawReadWindow(details:Record<string,unknown>,sp:Record<string,unknown>,
   details.raw!==true||details.rowPrefixes!==false||details.displayReadTargets!==undefined)return;
  const held=sp.holdout===true,meta=objectFields(details.meta),source=objectFields(meta.source);
  const actual=objectFields(details.readTarget);
- const split=actual.path===target.file&&(actual.sel===target.selector||
-  !!target.joined&&target.selector.startsWith("raw:")&&actual.sel===target.selector.slice(4)+":raw");
+ const split=actual.path===target.file&&actual.sel===(target.canonical??target.selector);
  const fileProof=source.type==="path"&&typeof source.value==="string"&&isAbsolute(source.value)&&
   resolve(source.value)===resolve(cwd,target.file);
  const display=objectFields(details.displayContent),rows=display.lineNumbers;
@@ -681,9 +740,10 @@ function rawReadWindow(details:Record<string,unknown>,sp:Record<string,unknown>,
   !proof||proof.exact!==readDigest(visible)))return;
  if((whole||target.local)&&(!(early||recent)||meta.truncation!==undefined||sp.plainChars!==sp.inChars||sp.cappedChars!==undefined))return;
  if(joined){
-  if(target.inputMismatch||(early?details.readTarget!==undefined:!split)||!fileProof||details.displayContent!==undefined||
+  if(target.inputMismatch||(early?details.readTarget!==undefined:!split)||!fileProof||
   !proof||proof.exact!==readDigest(visible))return;
-  if(!held&&!retained)return {missing:"raw_ranges_unavailable"};
+  if(!held&&!retained)return {missing:"raw_ranges_unavailable",
+  ranges:proof.expected===sp.outChars&&joinedHead(target,sp,visible)?[]:undefined};
  }
  const text=joined?retained??visible:display.text,first=joined?1:num(display.startLine);
  const count=joined??(Array.isArray(rows)?rows.length:0);
@@ -727,14 +787,28 @@ function rawReadWindow(details:Record<string,unknown>,sp:Record<string,unknown>,
   start+"-"+(start+shown-1)+" of "+start+"-"+(start+lines.length-1)+" shown verbatim. Read on with ";
  const tail=":"+(start+shown)+"-"+(start+pageEnd(shown)-1)+":raw.]"+terminal;
  const candidate=head+target.file+tail;
- if(!held)return visible===candidate?{text}:undefined;
- if(retained)return {text,candidate};
+ let ranges:Bounds[]|undefined;
+ if(joined&&target.ranges&&target.priorRows){
+  const n=lines.length-Number(lf)-target.priorRows;
+  const last=target.ranges.at(-1)!;
+  ranges=[...target.ranges.slice(0,-1),{first:last.first,last:last.first+n-1}];
+  if(retained){
+  const o=objectFields(sp.original),map=o.map,kept=o.kept;
+  if(o.windows!==undefined||o.path!==undefined||o.start!==1||o.lines!==lines.length||
+  map!==undefined&&(!Array.isArray(map)||map.length!==shown+1||map.at(-1)!==null||
+  map.some((v,i)=>i<shown&&v!==i+1))||
+  kept!==undefined&&(!Array.isArray(kept)||kept.length!==1||!Array.isArray(kept[0])||
+  kept[0].length!==2||kept[0][0]!==1||kept[0][1]!==shown))return;
+  }
+ }
+ if(!held)return visible===candidate?{text,ranges}:undefined;
+ if(retained)return {text,candidate,ranges};
  const input=num(sp.inTokens),plain=num(sp.plainTokens),out=num(sp.outTokens);
  const qualified=target.skill||target.local||fileProof&&(format==="simple"||early||recent&&split);
  if(qualified&&sp.original===undefined&&sp.request===undefined&&
   sp.cappedChars===undefined&&candidate.length===sp.outChars&&candidate.length<text.length&&
   input&&plain&&out&&[input,plain,out].every(Number.isSafeInteger)&&input-out>=100&&
-  plain-out>=100&&plain-out===sp.savedTokens&&(sp.plainChars!==text.length||plain===input))return {text,candidate};
+  plain-out>=100&&plain-out===sp.savedTokens&&(sp.plainChars!==text.length||plain===input))return {text,candidate,ranges};
  return {text};
 }
 
@@ -878,11 +952,22 @@ function deliveryNotice(cwd:string,name:string,details:Record<string,unknown>,sp
   }
   const prefix=notes.length?"\n\n"+notes.join("\n")+"\n":"\n\n";
   if(!failed&&tail.startsWith(prefix)){
-  const rest=tail.slice(prefix.length);
-  if(details.backgroundJobs!==undefined)return jobNotice(details.backgroundJobs,rest);
-  if(rest==="[shell busy; state not kept]")return "shell_busy";
+  const rest=tail.slice(prefix.length).split("\n");
+  let kind:string|undefined;
+  if(rest[0]==="[ended by exit/errexit]"){rest.shift();kind="shell_compound";}
   if(cwd&&!/[\r\n]/.test(cwd)&&["cwd → "+cwd,"cwd → "+cwd+", set -e off","set -e off"]
-  .some(x=>rest==="[next call: "+x+"]"))return "shell_reset";
+  .some(x=>rest[0]==="[next call: "+x+"]")){
+  rest.shift();kind=kind?"shell_compound":"shell_reset";
+  }
+  if(rest[0]==="[shell busy; state not kept]"){
+  rest.shift();kind=kind?"shell_compound":"shell_busy";
+  }
+  if(details.backgroundJobs!==undefined){
+  if(rest.at(-1)==="[jobs invisible to later bash calls' wait, jobs and %N]"){rest.pop();kind="shell_compound";}
+  const job=jobNotice(details.backgroundJobs,rest.join("\n"));
+  return job&&kind?"shell_compound":job;
+  }
+  if(!rest.length)return kind;
   }
   let suffix=notes.length?"\n\n"+notes.join("\n"):"";
   if(failed){
@@ -1077,6 +1162,7 @@ function differenceBand(n:number){
  const size=Math.abs(n);
  return size===0?"0":size===1?"1":size<=5?"2-5":size<=32?"6-32":size<=128?"33-128":size<=512?"129-512":"over_512";
 }
+const candidateFooter=(n:unknown)=>n==="shell_reset"||n==="shell_busy"||n==="running_deadline"||n==="shell_compound";
 function deliveryEvidence(a:Attr,sp:Record<string,unknown>,visible:string,proof:ReadProof,raw?:string,notice?:string){
  const expected=num(sp.holdout===true||sp.gated===true?sp.plainChars:sp.outChars);
  if(raw!==undefined)a["omp.spotlight.source_units"]=raw.length;
@@ -1099,7 +1185,7 @@ function deliveryEvidence(a:Attr,sp:Record<string,unknown>,visible:string,proof:
   key&&key===proof.prefix.get(visible.length)?"truncation":"unexplained";
   }else if(measured)change=visible.length===expected?"matched":"unexplained";
  }else if(measured&&visible.length!==expected)change="unexplained";
- if(footer)change=notice==="shell_busy"||notice==="shell_reset"||notice==="running_deadline"?"candidate_footer":"verified_footer";
+ if(footer)change=candidateFooter(notice)?"candidate_footer":"verified_footer";
  a["omp.spotlight.delivery_change"]=change;
  a["omp.spotlight.delivery_stage"]=proof?changed?"after_result":"at_result":"unobserved";
  return !changed||footer;
@@ -1123,7 +1209,7 @@ function captureQuality(a:Attr,bufferFull=false,diagnostic?:string):Attr{
   if(delivery==="length_mismatch"||delivery==="ok")delivery="ok_"+notice;
  }
  if(original==="length_mismatch"&&a["omp.spotlight.source_notice"]==="conflict")original="ok_conflict";
- const recognized=notice==="shell_busy"||notice==="shell_reset"||notice==="running_deadline";
+ const recognized=candidateFooter(notice);
  if(delivery==="length_mismatch"&&recognized&&a["omp.spotlight.delivery_change"]==="mapped_body")delivery="ok_mapped_body";
  if(delivery==="length_mismatch"&&notice&&!recognized)delivery="ok_"+notice;
  const cleanup=a["omp.spotlight.delivery_change"]==="control_cleanup";
@@ -1138,7 +1224,8 @@ function captureQuality(a:Attr,bufferFull=false,diagnostic?:string):Attr{
  const full=original.startsWith("ok")&&delivery.startsWith("ok")&&(!held||candidate==="ok"||candidate==="reconstructed");
  const missing=(v:string)=>v!=="unverified_selection"&&v!=="content_mismatch"&&v!=="length_mismatch"&&!v.startsWith("ok")&&v!=="reconstructed"&&v!=="not_applicable";
  const parts=[original,delivery,candidate];
- const textStatus=bufferFull?"buffer_full":parts.includes("clipped")?"clipped":parts.some(missing)?"missing":"present";
+ const absent=!a["input.value"]||!a["output.value"]||held&&!a["omp.spotlight.candidate"];
+ const textStatus=bufferFull?"buffer_full":parts.includes("clipped")?"clipped":absent||parts.some(missing)?"missing":"present";
  const expected=num(a[held?"omp.spotlight.plainChars":"omp.spotlight.outChars"]);
  const units=String(a["output.value"]).length;
  const difference=(delivery==="length_mismatch"||delivery==="ok_sanitized")&&expected!==undefined&&units!==expected?
@@ -1591,6 +1678,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   const encode=()=>{
   if(s.name==="spotlight.compare")quality=captureQuality(data,false,diagnostic);
   if(s.name==="llm.chat"&&data["omp.input.source"])quality={
+  "omp.input.reason":data["omp.clipped.input.value"]?"size_limit":data["input.value"]?"text":data["omp.input.reason"],
   "omp.input.capture":data["omp.clipped.input.value"]?"clipped":data["input.value"]?"present":"unavailable"};
   s.attributes=attrs(quality?{...data,...quality}:data);
   if(reason)s.attributes.push({key:"gen_ai.response.finish_reasons",value:{arrayValue:{values:[{stringValue:reason}]}}});
@@ -1690,9 +1778,18 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
  const closing=new AbortController();
  const inflight=new Set<{signal:Signal;at:number}>();
  type DeliveryResult="accepted"|"rejected"|"unconfirmed"|"retried";
+ type DeliveryClass=DeliveryResult|"recovered"|"partial";
+ const interval=new Map<string,{signal:Signal;result:DeliveryClass;units:number;requests:number}>();
+ let sinceDelivery=now();
+ function delivery(signal:Signal,result:DeliveryClass,units:number,requests=0){
+  if(!units&&!requests)return;
+  const key=signal+"/"+result,row=interval.get(key)??{signal,result,units:0,requests:0};
+  row.units+=units;row.requests+=requests;interval.set(key,row);
+ }
  const deliveries=new Map<string,{signal:Signal;response:string;result:DeliveryResult;count:number}>();
  function account(signal:Signal,response:string,result:DeliveryResult,n:number){
   if(!n)return;
+  if(response==="disabled"||response==="buffer")delivery(signal,result,n);
   const key=signal+"/"+response+"/"+result;
   const bucket=deliveries.get(key)??{signal,response,result,count:0};
   bucket.count+=n;
@@ -1737,7 +1834,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
  }
  async function post(signal:Signal,payload:object,n:number,healthReport=false,
   queuedAt=performance.now(),authorized?:()=>boolean):Promise<Outcome>{
-  const before=cancellation,epoch=sessionEpoch;
+  const before=cancellation,epoch=sessionEpoch,route=project;
   const valid=()=>active()&&before===cancellation&&!!token&&process.env.NODE_TLS_REJECT_UNAUTHORIZED!=="0"&&
   (!authorized||authorized());
   if(!valid()){
@@ -1752,6 +1849,11 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   const report=(msg:string,response:string,accepted=0,rejected=0)=>{
   const unconfirmed=n-accepted-rejected;
   if(!healthReport){
+  if(route===project&&before===cancellation){
+  const ack=attempts>1?"recovered":"accepted";
+  delivery(signal,ack,accepted);delivery(signal,"rejected",rejected);delivery(signal,"unconfirmed",unconfirmed);
+  delivery(signal,unconfirmed?"unconfirmed":rejected?accepted?"partial":"rejected":ack,0,1);
+  }
   uncertain[signal]+=unconfirmed;
   account(signal,response,"accepted",accepted);
   account(signal,response,"rejected",rejected);
@@ -1771,6 +1873,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   await delay(wait,retry);
   if(retry.aborted||epoch!==sessionEpoch||performance.now()-started>=10000||!valid())return false;
   account(signal,group,"retried",n);
+  delivery(signal,"retried",n,1);
   return true;
   }
   let phase="request";
@@ -1856,7 +1959,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   price&&["omp.cache.read_miss","omp.cache.baseline_usd","omp.cache.charges_usd"].includes(name)
   ?attributes.concat(attrs({"omp.cache.price_source":price})):attributes;
   const point={asDouble:value,attributes:tags,timeUnixNano:time};
-  const gauge=rate||name.endsWith("_ms")||name==="omp.run.parallel_peak"||name==="omp.bash.background_open"||name==="omp.spotlight.followup.pending"||/^omp\.(?:context|session|export)\./.test(name)||
+  const gauge=rate||name.endsWith("_ms")||name==="omp.run.parallel_peak"||name==="omp.bash.background_open"||name==="omp.spotlight.followup.pending"||/^omp\.(?:context|session|export(?!\.interval\.))\./.test(name)||
   /^omp\.cache\.(?:warm_cost_usd|compact_cost_usd|miss_cost_usd|spent_usd|continuation_probability)$/.test(name);
   metrics.push({name,unit,...(gauge?{gauge:{dataPoints:[point]}}:{sum:{aggregationTemporality:1,isMonotonic:true,dataPoints:[{...point,startTimeUnixNano:startTime}]}})});
   }
@@ -1949,6 +2052,9 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   const values=metricSeries({"omp.export.dropped":lost,"omp.export.unconfirmed":unconfirmed,
   "omp.export.cache_listener":1},metricAttributes({}),when,when);
   for(const signal of ["traces","metrics"] as const){
+  let expected=1;
+  for(const row of interval.values())if(row.signal===signal)expected+=Number(!!row.units)+Number(!!row.requests);
+  values.push(...metricSeries({"omp.export.interval.marker":expected},metricAttributes({"omp.export.signal":signal}),when,sinceDelivery));
   let since=(signal==="traces"?queue[0]?.at:metricBacklog[0]?.at)??stamp;
   for(const item of inflight)if(item.signal===signal)since=Math.min(since,item.at);
   values.push(...metricSeries({"omp.export.queue_age_ms":Math.max(0,Math.round(stamp-since))},
@@ -1958,6 +2064,11 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   values.push(...metricSeries({"omp.export.delivery":count},metricAttributes({"omp.export.signal":signal,
   "omp.export.response":response,"omp.export.result":result}),when,when));
   }
+  for(const {signal,result,units,requests} of interval.values()){
+  values.push(...metricSeries({"omp.export.interval.units":units||undefined,"omp.export.interval.requests":requests||undefined},
+  metricAttributes({"omp.export.signal":signal,"omp.export.result":result}),when,sinceDelivery));
+  }
+  interval.clear();sinceDelivery=when;
   queueMetrics({metrics:values,count:values.length},true);
  }
  let maintenanceAt=0,reportedDropped=0,reportedUnconfirmed=0,lastPulse:number|undefined;
@@ -2056,6 +2167,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   if(!/^[0-9a-f]{64}$/.test(key)||!allowed(ctx,cfg))throw Error();
   const why=denial(cfg);if(why){stop(why);return;}
   token=key;primary.identify(ctx);enabled=true;reasonOff="";lastPulse=undefined;
+  interval.clear();sinceDelivery=now();
   if(!active())return;
   primary.journal(ctx,true,false,batch);
   indicator();maintain(true);
@@ -2093,7 +2205,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
  let agentName:string|undefined,agentKind:string|undefined,agentDepth:number|undefined;
  let run:Span|undefined,turn:Span|undefined,llm:Span|undefined,compact:Span|undefined,retry:Span|undefined;
  let prompt="",system="",fallbackApplied=false;
- let trigger="unreported",input="",inputSource="",inputNotice="",inputUnits=0,retained=false,turnStop:StopLabel|undefined,terminalHttp:number|undefined;
+ let trigger="unreported",input="",inputSource="",inputNotice="",emptyInput="",inputLimited=false,inputUnits=0,retained=false,turnStop:StopLabel|undefined,terminalHttp:number|undefined;
  let previousReport:ReportMark|undefined,handoffPlan:HandoffPlan|undefined;
  let parentAnswers:AnswerInbox|undefined;
  const taskLaunches=new Map<string,TaskLaunch>();
@@ -2206,19 +2318,33 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   }
   return duration??Math.max(0,Number(BigInt(s.endTimeUnixNano)-BigInt(s.startTimeUnixNano))/1e6);
  }
+ function inputText(value:unknown){
+  if(Array.isArray(value)&&!value.slice(0,256).some(b=>typeof b==="string"?b:b?.type==="text"&&b.text))return "";
+  return readText(value);
+ }
+ function emptyReason(value:unknown,source:string){
+  if(value==="")return source+"_empty";
+  if(Array.isArray(value)){
+  if(value.length>256)return "size_limit";
+  if(value.every(b=>b?.type==="text"&&b.text===""))return source+"_empty";
+  if(value.every(b=>["image","audio","video"].includes(b?.type)||b?.type==="text"&&b.text===""))return "media_only";
+  }
+  return "host_omitted";
+ }
  function currentInput(text:string,source:string,units=text.length,notice=""){
   if(!notice)reportCards.length=0;
-  input=text.slice(0,cfg.caps.input);inputSource=source;inputUnits=units;inputNotice=notice;retained=false;
+  emptyInput="";inputLimited=false;input=text.slice(0,cfg.caps.input);inputSource=source;inputUnits=units;inputNotice=notice;retained=false;
  }
  let pendingPrompt="",pendingUnits=0;
  function fallbackInput(text:string){
   pendingPrompt=text.slice(0,cfg.caps.input);pendingUnits=text.length;
  }
  function appendInput(text:string,source:string,units=text.length){
-  if(!inputUnits){currentInput(text,source,units);return;}
+  const limited=inputLimited;
+  if(!inputUnits){currentInput(text,source,units);inputLimited=limited;return;}
   const sep=source==="user"&&inputSource==="user"?"\n\n":"\n";
   const part=text.slice(0,Math.max(0,cfg.caps.input-input.length));
-  currentInput(input+sep+part,inputSource===source?source:"mixed",inputUnits+sep.length+units,inputNotice);
+  currentInput(input+sep+part,inputSource===source?source:"mixed",inputUnits+sep.length+units,inputNotice);inputLimited=limited;
  }
  const noticeKeys=new Set<string>(),reportCards:string[]=[];
  function noticeInput(m:Record<string,unknown>,ctx:ExtensionContext){
@@ -2248,10 +2374,11 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   const id=toolId(part.id);if(id)a[key+"id"]=id;
   if(++index>=16)break;
   }
+  return index;
  }
  let requestedModel:string|undefined,requestId:string|undefined,httpStatus:number|undefined,lastRequest:UsageEvent|undefined;
  type RankEvidence={status?:"scored"|"failed"|"zero_calls"|"unknown";calls?:number;ms?:number};
- type ReadObservation={ordinal:number;batch?:string;multipleRanges?:boolean;bounds?:Bounds;raw?:boolean;delivered?:number;plain?:number};
+ type ReadObservation={ordinal:number;batch?:string;weak?:string;multipleRanges?:boolean;ranges?:Bounds[];raw?:boolean;delivered?:number;plain?:number};
  const toolParents=new Map<string,string>(),tools=new Map<string,{span:Span;read:ReadObservation;name:unknown;path?:string;rawTarget?:RawTarget;proof?:ReadProof;evalSeen?:boolean;evalExit?:ReturnType<typeof evalExit>;rank:RankEvidence}>();
  let headersAt:number|undefined,requestAt:number|undefined,lastSystem:string|undefined,systemChanged:boolean|undefined;
  function clearRequest(){requestedModel=requestId=undefined;httpStatus=headersAt=requestAt=undefined;}
@@ -2508,11 +2635,17 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
  }
  type Shape={call?:string;name:string;at:number;started:string;ms?:number;trace?:string;
   scoring:NonNullable<RankEvidence["status"]>;attrs:Attr;rerank:boolean;failed:boolean};
- function publishShape(q:Shape,why:string,owner="unknown",parent?:RunRef,conversation?:string){
+ function publishShape(q:Shape,why:string,owner="unknown",parent?:RunRef,conversation?:string,detail?:string){
   const link={"gen_ai.tool.name":q.name,"omp.spotlight.use":"shape","omp.spotlight.owner":owner,
-  "omp.spotlight.scoring":q.scoring,"omp.spotlight.link_reason":why};
+  "omp.spotlight.scoring":q.scoring,"omp.spotlight.link_reason":why,
+  ...(detail?{"omp.spotlight.link_detail":detail}:{})};
   recordMetrics({"omp.spotlight.rank.events":1,"omp.spotlight.rank.attributed_calls":num(q.attrs["omp.spotlight.rank.calls"])},q.started,
   {...link,"omp.spotlight.link":parent?"linked":q.call?"unmatched":"no_call_id"},parent?.traceId??q.trace);
+  if(detail){
+  const gap:Span=newSpan(lane(undefined),"spotlight.rank.unverified","CHAIN");
+  gap.startTimeUnixNano=gap.endTimeUnixNano=q.started;
+  finish(gap,{...link,...attributesForIds({"omp.entry.id":hostId(q.attrs["omp.entry.id"])})});
+  }
   if(!q.call||!parent)return;
   const kind=q.rerank?"RERANKER":"CHAIN";
   const s=owner==="advisor"?newSpan({...advisorIdentity(),sid:conversation??sid},"spotlight.rank",kind,parent):
@@ -2523,9 +2656,10 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   }
   finish(s,{...link,...q.attrs,"gen_ai.tool.call.id":q.call},q.failed);
  }
- type LateCall={conversation:string;entry:string;from:number;name:string;parent:RunRef;conflict?:boolean;
+ type LateCall={conversation:string;entry:string;request?:string;from:number;name:string;parent:RunRef;conflict?:boolean;
   result?:{id:string;parentId:string;end:number;failed:boolean}};
  type LateShape=Shape&{after:number;deadline:number;manager:WeakRef<ExtensionContext["sessionManager"]>};
+ const requests=new Map<string,string>();
  const lateCalls=new Map<string,LateCall>(),lateShapes=new Map<string,LateShape>(),lateSeen=new Map<string,number>();
  function settleAdvisors(final=false){
   const now=Date.now();
@@ -2538,6 +2672,8 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   publishShape(q,"session_mismatch");
   else if(item&&result&&(q.at<item.from||q.at>result.end||q.ms!==undefined&&q.ms>q.at-item.from+1))
   publishShape(q,"time_mismatch");
+  else if(item&&result&&(!item.request||requests.get(item.request)!==item.entry))
+  publishShape(q,"post_run_unverified","unknown",undefined,undefined,!item.request?"missing_request":"request_conflict");
   else if(item&&result){
   const tool=newSpan({...advisorIdentity(),sid:item.conversation},"tool.execute","TOOL",item.parent);
   tool.startTimeUnixNano=String(BigInt(item.from)*1000000n);
@@ -2547,7 +2683,8 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   "omp.entry.parent_id":result.parentId,"omp.tool.timing_source":"advisor_transcript"},result.failed);
   q.ms=Math.min(q.ms??0,q.at-item.from);
   publishShape(q,"advisor_post_run","advisor",tool,item.conversation);
-  }else if(final||now>=q.deadline)publishShape(q,"post_run_unverified");
+  }else if(final||now>=q.deadline)publishShape(q,"post_run_unverified","unknown",undefined,undefined,
+  !item?"missing_transcript":!item.request?"missing_request":"missing_result");
   else continue;
   lateShapes.delete(call);lateCalls.delete(call);
   }
@@ -2584,18 +2721,21 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   "omp.spotlight.followup.state":reread||end==="run_end"?"closed":end==="interrupted"?"interrupted":"censored"};
   if(!reread&&end!=="run_end"){
   const s=start("spotlight.followup","CHAIN",item.parent);
+  dims["omp.spotlight.followup.reason"]=end;
   dims["omp.spotlight.scoring"]=item.rank.status??"unknown";
   const series={"omp.spotlight.followup.censored":1};
   recordMetrics(series,item.parent.startTimeUnixNano,dims,s.traceId);
   finish(s,{...dims,...series,"omp.spotlight.followup.age_ms":age,"omp.incomplete":true});
   return;
   }
-  const {batch,bounds}=item.read;
+  const {batch,ranges}=item.read;
   const parallel=next&&(next.ordinal<=item.tools||batch&&next.batch===batch);
-  const kind=parallel?"parallel":!batch||!bounds?"unknown":!next?"no_reread":
-  !next.batch||!next.bounds?"unknown":next.bounds.first>bounds.last||next.bounds.last<bounds.first?"disjoint":
-  next.raw?"raw_recovery":"overlap";
+  const issue=!batch||next&&!next.batch?"weak_batch":item.read.weak||next?.weak||
+  (!ranges||next&&(!ranges.length||!next.ranges?.length)?"missing_coordinates":undefined);
+  const kind=parallel?"parallel":issue?"unknown":!next?"no_reread":
+  !intersects(ranges!,next.ranges!)?"disjoint":next.raw?"raw_recovery":"overlap";
   dims["omp.spotlight.followup.kind"]=kind;
+  if(parallel||issue)dims["omp.spotlight.followup.reason"]=parallel?"parallel":issue!;
   let recovered:number|undefined;
   if(reread&&text!==undefined&&item.hidden){
   const matches=new Set<string>();
@@ -2640,10 +2780,12 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   shaped:NonNullable<ReturnType<typeof spotlightResult>>,name:string,details:Record<string,unknown>,path?:string,rawTarget?:RawTarget,failed=false,proof?:ReadProof){
   const layout=name==="read"&&rawCut(sp)?!rawTarget?"other":rawTarget.joined?"joined":rawTarget.skill?"skill":rawTarget.local?"local":"single":undefined;
   const dims={"gen_ai.tool.name":name,...shaped.dims,...attributesForIds({"omp.spotlight.raw_layout":layout})};
-  let hidden:Set<string>|undefined,notice:string|undefined,consistent=true,comparisonDims:Attr|undefined;
+  let hidden:Set<string>|undefined,notice:string|undefined,consistent=true,comparisonDims:Attr|undefined,selection:Bounds[]|undefined;
   if(cfg.config?.spotlightContent===true){
   const original=objectFields(sp.original),held=shaped.outcome==="held_out"||shaped.outcome==="gated";
-  const before=spotlightSpill(ctx,sid,original.url,spillSession);
+  const rejected=layout==="other"&&sp.original!=null||layout==="joined"&&
+  (!rawTarget?.snapshot||rawTarget.inputMismatch||rawTarget.snapshot!==joinedProof(details,sp));
+  const before=rejected?{text:undefined,reason:"unverified_selection"}:spotlightSpill(ctx,sid,original.url,spillSession);
   const declared=held?sp.plainChars:sp.outChars;
   const cleaned=!failed&&path&&name==="read"&&sp.tool===name&&!rawTarget?.joined&&proof?.expected===declared
   ?formattedRead(proof,visible,before.text??objectFields(details.displayContent).text):undefined;
@@ -2655,21 +2797,26 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   else if(agentKind==="sub"&&!spillSession?.parent)before.reason="unverified_delegation";
   else display=rawReadWindow(details,sp,cleaned??visible,rawTarget,ctx.cwd,ompVersion,proof,undefined,owner.root);
   }
+  selection=display?.ranges;
   const raw=before.text??display?.text;
-  const proposed=display?.candidate?{text:display.candidate,reason:undefined}:held?(typeof original.shapedUrl==="string"&&original.shapedUrl===original.url?
+  const proposed=rejected?undefined:display?.candidate?{text:display.candidate,reason:undefined}:held?(typeof original.shapedUrl==="string"&&original.shapedUrl===original.url?
   {reason:"duplicate_reference",text:undefined}:spotlightSpill(ctx,sid,original.shapedUrl,spillSession)):undefined;
   const plain=shaped.outcome==="unchanged"||held;
-  const source=display?.text?(rawTarget?.joined?"plain":"read_display"):raw?"original":plain?"plain":"unavailable";
+  let source=display?.text?(rawTarget?.joined?"plain":"read_display"):raw?"original":plain?"plain":"unavailable";
   const pair=start("spotlight.compare","CHAIN",parent);
   const a=fields.get(pair)!;
   const delegation=agentKind!=="sub"?"direct":
   !spillSession?.parent||"reason" in comparisonOwner(ctx,sid,spillSession)?"unverified":taskRoute;
-  Object.assign(a,shaped.span,dims,{"omp.spotlight.source":source,"omp.spotlight.delegation":delegation});
-  if(layout==="joined"&&rawTarget&&before.text){
+  Object.assign(a,shaped.span,dims,{"omp.spotlight.delegation":delegation});
+  if(rejected)a["omp.spotlight.raw_check"]="unverified";
+  else if(layout==="joined"&&rawTarget&&before.text){
   const check=path?rawReadWindow(details,sp,visible,rawTarget,ctx.cwd,ompVersion,proof,before.text):undefined;
   if(!check?.text)a["omp.spotlight.raw_check"]="unverified";
   else if(held&&proposed?.text!==check.candidate)a["omp.spotlight.raw_check"]="candidate_mismatch";
-  else a["omp.spotlight.raw_check"]="verified";
+  else{
+  a["omp.spotlight.raw_check"]="verified";
+  selection=check.ranges;
+  }
   }
   const described=raw&&cleaned||visible;
   notice=deliveryNotice(ctx.cwd,name,details,sp,described,before.text,failed)??columnNotice(name,details,sp,described,before.text);
@@ -2686,11 +2833,21 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   if(notice)a["omp.spotlight.delivery_notice"]=notice;
   if(name==="read"&&sp.tool===name&&conflictWindow(details,sp,before.text,visible))a["omp.spotlight.source_notice"]="conflict";
   if(!raw&&(held||shaped.outcome==="applied"))a["omp.spotlight.original_missing_reason"]=display?.missing??before.reason??"empty_artifact";
-  if(proposed?.text)a["omp.spotlight.candidate_source"]=display?.candidate?"raw_reconstructed":"artifact";
-  if(proposed&&!proposed.text)a["omp.spotlight.candidate_missing_reason"]=proposed.reason??"empty_artifact";
-  addText(pair,"input.value",raw||(plain?visible:undefined));
+  if(a["omp.spotlight.raw_check"]==="unverified"){
+  a["omp.spotlight.original_missing_reason"]="unverified_selection";
+  source="unavailable";
+  }else addText(pair,"input.value",raw||(plain?visible:undefined));
+  a["omp.spotlight.source"]=source;
   addText(pair,"output.value",visible);
-  addText(pair,"omp.spotlight.candidate",proposed?.text);
+  if(proposed&&!proposed.text)a["omp.spotlight.candidate_missing_reason"]=proposed.reason??"empty_artifact";
+  else if(proposed?.text){
+  if(layout==="joined"&&!display?.candidate&&a["omp.spotlight.raw_check"]!=="verified")
+  a["omp.spotlight.candidate_missing_reason"]="content_mismatch";
+  else{
+  a["omp.spotlight.candidate_source"]=display?.candidate?"raw_reconstructed":"artifact";
+  addText(pair,"omp.spotlight.candidate",proposed.text);
+  }
+  }
   if(typeof original.heat==="string"&&/^[0-9-]{1,5000}$/.test(original.heat))a["omp.spotlight.heat"]=original.heat;
   if(typeof original.why==="string"&&/^[asncbfr-]{1,5000}$/.test(original.why))a["omp.spotlight.why"]=original.why;
   const ranking=spotlightRanking(original);
@@ -2709,7 +2866,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   "omp.agent.role":agentKind==="sub"?"sub":"main","omp.spotlight.source":source,
   "omp.spotlight.delegation":delegation};
   }
-  return {hidden,notice,consistent,comparisonDims};
+  return {hidden,notice,consistent,comparisonDims,ranges:consistent?selection:undefined};
  }
  function summarizeRun(s:Span,status:CaptureStatus,incomplete:boolean){
   if(status==="unknown"&&!stats.responses)return;
@@ -2759,6 +2916,8 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   recordMetrics(series,span.startTimeUnixNano,dims,span.traceId,false,{
   "omp.agent.role":agentKind==="sub"?"sub":"main","omp.input.source":a["omp.input.source"],
   "omp.input.capture":quality?.["omp.input.capture"]??"buffer_full",
+  "omp.input.reason":quality?.["omp.input.reason"]??"queue_limit","omp.output.kind":a["omp.output.kind"],
+  ...(a["omp.response.failure"]?{"omp.response.failure":a["omp.response.failure"]}:{}),
   "omp.cache.price_source":a["omp.cache.price_source"],
   ...(a["omp.input.notice"]?{"omp.input.notice":a["omp.input.notice"]}:{})});
  }
@@ -3035,6 +3194,11 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   classification:typeof m.errorClassificationMessage==="string"?m.errorClassificationMessage.slice(0,512):undefined});
   if(!parent||parent.parentSpanId||!agentId||!lastRun||stop!=="toolUse"||
   !Array.isArray(m.content)||m.content.length>256)return;
+  const request=hostId(m.requestId);
+  if(request){
+  if(!requests.has(request)&&requests.size>=256)requests.delete(requests.keys().next().value!);
+  requests.set(request,requests.has(request)?"":id);
+  }
   cursor.batch={entry:id,tail:id,ids:new Set([id])};
   for(const part of m.content){
   if(part?.type!=="toolCall")continue;
@@ -3044,7 +3208,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   const old=lateCalls.get(call);
   if(old){old.conflict=true;continue;}
   if(lateCalls.size>=128)lateCalls.delete(lateCalls.keys().next().value!);
-  lateCalls.set(call,{conversation,entry:id,from:end,name,
+  lateCalls.set(call,{conversation,entry:id,request,from:end,name,
   parent:{traceId:parent.traceId,spanId:parent.spanId,session:root}});
   }
  }
@@ -3288,7 +3452,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   handoffs=new Set();parentJobs=undefined;
   pendingJobs.clear();generations.clear();openJobs=0;
   noticeKeys.clear();advisorOffsets.clear();armedAt=0;advisorPending=false;lastRun=undefined;
-  lateCalls.clear();lateShapes.clear();lateSeen.clear();
+  lateCalls.clear();lateShapes.clear();lateSeen.clear();requests.clear();
   previousReport=handoffPlan=undefined;
   pendingReply=undefined;turnLeaf=undefined;clearTurn();
   settling.length=0;cuts.clear();
@@ -3393,9 +3557,11 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   const m=e.message;
   if(m.role==="user"){
   previousReport=handoffPlan=undefined;
-  const text=readText(m.content);
+  const text=inputText(m.content);
+  if(run&&retained)currentInput("","");
+  if(run&&Array.isArray(m.content)&&m.content.length>256)inputLimited=true;
+  if(run&&!text&&!inputUnits)emptyInput=emptyReason(m.content,"user");
   if(run&&text){
-  if(retained)currentInput("","");
   fallbackInput("");appendInput(text,"user");
   }
   if(run&&!fields.get(run)?.["input.value"])addText(run,"input.value",text);
@@ -3488,6 +3654,14 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   }
   addText(s,"input.value",input,inputUnits);
   a["omp.input.source"]=input?inputSource:"unavailable";
+  if(!input)a["omp.input.reason"]=inputLimited?"size_limit":emptyInput||"host_omitted";
+  else if(inputLimited){
+  const fieldsForCall=fields.get(s)!;
+  mark(fieldsForCall,"input.value");delete fieldsForCall["omp.original_units.input.value"];
+  }
+  if(stop==="error")a["omp.response.failure"]=terminalHttp===408&&m.requestBodyReadTimeoutFullReplay===true?"request_timeout":
+  terminalHttp?"http_error":testedDelivery&&errorId!==undefined&&Number.isSafeInteger(errorId)&&errorId<=0xffffffff&&
+  (errorId&0x41000)===0x41000?"provider_timeout":"unknown";
   if(inputNotice)a["omp.input.notice"]=inputNotice;
   if(isFailure(result))retained=true;else currentInput("","");
   const out=readText(m.content);
@@ -3512,8 +3686,8 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   a["omp.handoff.previous_entry_id"]=plan.prior;
   recordMetrics({"omp.delegation.answer_handoffs":1},s.startTimeUnixNano,evidence,s.traceId);
   }
-  captureCall(s,m.content);addText(s,"output.value",modelOutput);
-  a["omp.output.kind"]=out?"text":stop==="toolUse"?"tool_calls":result!=="ok"?result:"empty";
+  const calls=captureCall(s,m.content);addText(s,"output.value",modelOutput);
+  a["omp.output.kind"]=out?"text":calls?"tool_calls":result!=="ok"?result:"empty";
   for(const key of ["output.value","omp.original_units.output.value","omp.clipped.output.value"])delete envelope[key];
   if(envelope["omp.truncated"]&&!Object.keys(envelope).some(k=>k.startsWith("omp.clipped.")))delete envelope["omp.truncated"];
   envelope["omp.output.kind"]=a["omp.output.kind"];
@@ -3636,6 +3810,11 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   }
   const part=Array.isArray(e.content)&&e.content.length===1?e.content[0]:undefined;
   const sp=objectFields(objectFields(e.details).spotlight);
+  if(target?.joined){
+  if(target.snapshot!==undefined||e.isError)target.inputMismatch=true;
+  target.snapshot=joinedProof(objectFields(e.details),sp);
+  if(!target.snapshot)target.inputMismatch=true;
+  }
   const expected=num(sp.holdout===true?sp.plainChars:sp.outChars);
   entry.proof=part?.type==="text"&&typeof part.text==="string"?readProof(part.text,expected,
   entry.name==="read"&&testedDelivery&&!e.isError):undefined;
@@ -3658,6 +3837,10 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   stats.failed++;
   if(bash){
   Object.assign(failure,foregroundFailure(result.details));
+  if(testedDelivery&&failure["omp.bash.evidence"]==="missing"&&e.isError===true&&e.toolName===name){
+  const tool=intercepted(fields.get(s)!,result);
+  if(tool)Object.assign(failure,{"omp.bash.evidence":"policy","omp.tool.failure_cause":"policy_denied","omp.bash.suggested_tool":tool});
+  }
   if(failure["omp.bash.evidence"]==="reported"&&nonzeroExit(details.exitCode))
   fields.get(s)!["omp.tool.exit_code"]=details.exitCode;
   }else if(cellExit){
@@ -3676,11 +3859,19 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   const comparison=shaped&&compareResult(ctx,s,sp,visible,shaped,name,valid||bash||evalNotice?details:{},
   valid?entry.path:undefined,entry.rawTarget,failed,entry.proof);
   if(path){
-  if(!entry.read.multipleRanges)entry.read.bounds=readBounds(details,sp);
+  if(entry.read.multipleRanges)entry.read.ranges=comparison?.ranges;
+  else{
+  const bounds=readBounds(details,sp);
+  if(bounds)entry.read.ranges=[bounds];
+  }
   entry.read.raw=details.raw===true;
   const declared=num(sp.holdout===true||sp.gated===true?sp.plainChars:sp.outChars);
   if(comparison?.consistent!==false&&(declared===undefined||declared===visible.length||comparison?.notice))
   entry.read.delivered=shaped?.metrics["omp.spotlight.delivered_tokens"];
+  else entry.read.weak="delivery_conflict";
+  if(!entry.read.ranges&&!entry.read.weak&&(entry.read.multipleRanges||objectFields(sp.original).windows!==undefined||
+  objectFields(sp.original).start!==undefined||objectFields(details.displayContent).lineNumbers!==undefined||
+  objectFields(objectFields(details.meta).truncation).shownRange!==undefined))entry.read.weak="weak_window";
   entry.read.plain=shaped?.metrics["omp.spotlight.plain_tokens"];
   const previous=follow.get(path);
   if(previous){
@@ -3736,15 +3927,20 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   if(turn&&!stop)turn.status={code:0};
   finish(turn,data,failed);turn=undefined;
   if(Array.isArray(e.toolResults)&&e.toolResults.length){
-  let text="",units=0;
+  let text="",units=0,why="",limited=false;
   for(const result of e.toolResults){
-  const part=readText(result.content);
-  if(!part)continue;
+  const elided=num(result?.collapsedAt)||num(result?.prunedAt);
+  if(!elided&&Array.isArray(result?.content)&&result.content.length>256)limited=true;
+  const part=elided?"":inputText(result?.content);
+  if(!part){
+  const reason=elided?"host_elided":result?.role==="toolResult"?emptyReason(result.content,"tool"):"host_omitted";
+  why=why&&why!==reason?"host_omitted":reason;continue;
+  }
   if(units){units++;if(text.length<cfg.caps.input)text+="\n";}
   units+=part.length;
   if(text.length<cfg.caps.input)text+=part.slice(0,cfg.caps.input-text.length);
   }
-  currentInput(text,"tool_results",units);
+  currentInput(text,"tool_results",units);emptyInput=why;inputLimited=limited;
   }
  });
  function contextTokens(ctx:ExtensionContext){
@@ -3947,6 +4143,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   if(project!==next){
   await drain();
   if(queue.length||flight||pending.size)discard();
+  interval.clear();sinceDelivery=now();
   project=projectAttribute.stringValue=next;lastPulse=undefined;
   }
   cfg={...cfg,cwd:root,project,reason:cfg.enabled?(next!==local?"delegated":test?"validation":"default"):cfg.reason};
