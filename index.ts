@@ -748,9 +748,20 @@ function intersects(a:Bounds[],b:Bounds[]){
  }
  return false;
 }
-const hostFormats:Record<string,string>={"19.8.6":"base","19.8.7":"base","19.8.8":"base","19.8.9":"base","19.8.10":"simple","19.8.11":"legacy","19.8.12":"legacy","19.8.13":"target","19.8.14":"target","19.8.15":"target","19.8.16":"target"};
-function hostFormat(host?:string){
- return host&&Object.hasOwn(hostFormats,host)?hostFormats[host]:undefined;
+const hostFormats:Record<string,string>={"19.9.0":"target"};
+function hostRelease(raw:unknown){
+ const release=/^((?:0|[1-9]\d{0,3})(?:\.(?:0|[1-9]\d{0,3})){2})(?:\+[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?$/;
+ return typeof raw==="string"&&raw.length<=128?release.exec(raw)?.[1]:undefined;
+}
+function supportsHost(pi:ExtensionAPI){
+ const v=hostRelease(pi.pi?.VERSION),[major,minor]=(v??"").split(".").map(Number);
+ if(major>19||major===19&&minor>=9)return true;
+ const message="Observability requires OMP 19.9.0 or newer. Capture disabled.";
+ pi.registerCommand("otel",{description:message,handler:async(_args,ctx)=>ctx.ui.notify(message,"warning")});
+ return false;
+}
+function qualifiedHost(host?:string){
+ return !!host&&Object.hasOwn(hostFormats,host)&&hostFormats[host]==="target";
 }
 function rawReadWindow(details:Fields,sp:Fields,visible:string,target:RawTarget,
  cwd:string,host?:string,proof?:ReadProof,retained?:string,root?:string):RawWindow|undefined{
@@ -764,14 +775,14 @@ function rawReadWindow(details:Fields,sp:Fields,visible:string,target:RawTarget,
   resolve(source.value)===resolve(cwd,target.file);
  const display=objectFields(details.displayContent),rows=display.lineNumbers;
  const joined=target.joined,whole=target.skill||!!joined;
- const format=hostFormat(host),early=format==="legacy",recent=format==="target";
+ if(!qualifiedHost(host))return;
  if(target.local&&(target.inputMismatch||!target.snapshot||target.snapshot!==noteProof(details,target.file,root)||
   !proof||proof.exact!==readDigest(visible)))return;
- if((whole||target.local)&&(!(early||recent)||meta.truncation!==undefined||sp.plainChars!==sp.inChars||sp.cappedChars!==undefined))return;
+ if((whole||target.local)&&(meta.truncation!==undefined||sp.plainChars!==sp.inChars||sp.cappedChars!==undefined))return;
  if(joined){
-  if(target.inputMismatch||(early?target.folded||details.readTarget!==undefined:!split)||!fileProof||
+  if(target.inputMismatch||!split||!fileProof||
   !proof||proof.exact!==readDigest(visible))return;
-  if(intact)return recent&&visible.length===sp.inChars&&visible.length<=12000&&!visible.includes("\r")&&
+  if(intact)return visible.length===sp.inChars&&visible.length<=12000&&!visible.includes("\r")&&
   visible.split("\n",joined+2).length===joined+Number(visible.endsWith("\n"))?{ranges:target.ranges}:undefined;
   if(!held&&!retained)return {missing:"raw_ranges_unavailable",
   ranges:proof.expected===sp.outChars&&joinedHead(target,sp,visible)?[]:undefined};
@@ -835,7 +846,7 @@ function rawReadWindow(details:Fields,sp:Fields,visible:string,target:RawTarget,
  if(!held)return visible===candidate?{text,ranges}:undefined;
  if(retained)return {text,candidate,ranges};
  const input=num(sp.inTokens),plain=num(sp.plainTokens),out=num(sp.outTokens);
- const qualified=target.skill||target.local||fileProof&&(format==="simple"||early||recent&&split);
+ const qualified=target.skill||target.local||fileProof&&split;
  if(qualified&&sp.original===undefined&&sp.request===undefined&&
   sp.cappedChars===undefined&&candidate.length===sp.outChars&&candidate.length<text.length&&
   input&&plain&&out&&[input,plain,out].every(Number.isSafeInteger)&&input-out>=100&&
@@ -1547,13 +1558,7 @@ function inactive(pi:ExtensionAPI,message:string){
  pi.registerCommand("otel",{description:message,handler:async(_args,ctx)=>ctx.ui.notify(message,"warning")});
 }
 export default async function observability(pi:ExtensionAPI){
- const host=pi.pi?.VERSION;
- const match=typeof host==="string"&&/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:\+[a-zA-Z0-9.-]+)?$/.exec(host);
- if(!match||Number(match[1])<19||(Number(match[1])===19&&(Number(match[2])<8||
-  (Number(match[2])===8&&Number(match[3])<6)))){
-  inactive(pi,"Observability requires OMP 19.8.6 or newer. Capture disabled.");
-  return;
- }
+ if(!supportsHost(pi))return;
  let agent:string;
  try{
   agent=pi.pi.getAgentDir();
@@ -1749,10 +1754,8 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   cfg.windows,cfg.revision,identity.user,identity.device,cfg.config,cfg.source]));
  let project=cfg.project;
  const service="omp",projectAttribute={stringValue:project};
- const rawVersion=pi.pi?.VERSION;
- const release=/^((?:0|[1-9]\d{0,3})(?:\.(?:0|[1-9]\d{0,3})){2})(?:\+[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?$/;
- const ompVersion=typeof rawVersion==="string"&&rawVersion.length<=128?release.exec(rawVersion)?.[1]:undefined;
- const format=hostFormat(ompVersion),testedDelivery=format==="legacy"||format==="target";
+ const ompVersion=hostRelease(pi.pi?.VERSION);
+ const testedDelivery=qualifiedHost(ompVersion);
  const resource={attributes:[
   {key:"service.name",value:{stringValue:service}},
   {key:"service.instance.id",value:{stringValue:instance}},
@@ -3364,7 +3367,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   if(sessionManager)journal(ctx??{sessionManager},false,true);
  }
  function reloadScope(){
-  if((ompVersion!=="19.8.15"&&ompVersion!=="19.8.16")||agentKind!=="main"||agentDepth!==0||!sid||!agentId||parentAgentId||sid!==root)return;
+  if(!testedDelivery||agentKind!=="main"||agentDepth!==0||!sid||!agentId||parentAgentId||sid!==root)return;
   return digest(JSON.stringify([version,ompVersion,spillScope,project,cfg.cwd,cfg.caps,
   sid,sessionFile,agentId,agentName,agentDepth]));
  }
