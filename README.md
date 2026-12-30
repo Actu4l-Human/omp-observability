@@ -1,6 +1,6 @@
 # OMP Observability
 
-Export Oh My Pi sessions as OTLP/HTTP JSON traces and metrics to a gateway you control. Inspect the current request, token counts, cost estimates, cache decisions, tool activity and delivery from `/otel`. Requires OMP 19.8.6 or newer and Git.
+Export Oh My Pi sessions as OTLP/HTTP JSON traces and metrics to a gateway you control. Inspect the current request, token counts, cost estimates, cache decisions, tool activity and delivery from `/otel`. Starting with 3.0.19, use OMP 19.9.0 or newer and Git. Upgrade OMP first. If you still use OMP 19.8, stay on the previous extension and check the host version before upgrading.
 
 **Off by default.** Until the active profile has a valid connection and settings, the plugin registers a local help command and no capture handlers. Installing it requires no account or npm setup.
 

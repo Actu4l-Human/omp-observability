@@ -90,7 +90,16 @@ export function planRelease(payload, pkg, current) {
     text.includes('must(value.capture==="full"') && text.includes('join(root,"connection.json")') &&
     text.includes("const version=pkg.version;") && text.includes("export default async function observability(") &&
     !/[\0\r]|INSTALL_CONFIG|\.dpapi\b|node:child_process|node:dns|https?:\/\/|\b(?:\d{1,3}\.){3}\d{1,3}\b/i.test(text));
-  return { manifest: { ...pkg, version }, source: next };
+  // The host floor belongs to this repository. Change it atomically with
+  // the reviewed entry point, never from fields supplied by the sender.
+  const manifest = { ...pkg, version };
+  if (pkg.version === "3.0.18" && version === "3.0.19") {
+    requireValid(pkg.omp.compatibility?.host === ">=19.8.6" &&
+      existing === "7156d1067bdf93da4baafe92272378e2a8c695f19992d25818d4f77efb802e4e" &&
+      sha256 === "f8bc1303f61def8929fae28806af58d5407b3b46a30f355b578c39ef8f11a8fa");
+    manifest.omp = { ...pkg.omp, compatibility: { host: ">=19.9.0", tested: ["19.9.0"] } };
+  }
+  return { manifest, source: next };
 }
 
 function stage() {

@@ -19,7 +19,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        omp: [v19.8.6, latest]
+        omp: [v19.9.0, latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -155,7 +155,7 @@ jobs:
             echo "Existing tag requires manual verification."
             exit 1
           fi
-          gh release create "$tag" -R "$repo" --target "$GITHUB_SHA" --title "OMP Observability $tag" --generate-notes --notes "Opt-in OpenTelemetry for OMP 19.8.6 or newer. Full capture can include secrets. Review the [setup and privacy guide](https://github.com/$repo/blob/$GITHUB_SHA/README.md) before enabling."
+          gh release create "$tag" -R "$repo" --target "$GITHUB_SHA" --title "OMP Observability $tag" --generate-notes --notes "Opt-in OpenTelemetry for OMP 19.9.0 or newer. Full capture can include secrets. Review the [setup and privacy guide](https://github.com/$repo/blob/$GITHUB_SHA/README.md) before enabling."
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
   # Releases created by GITHUB_TOKEN do not trigger another release workflow.
