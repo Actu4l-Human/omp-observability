@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Capture is disabled until the active OMP profile explicitly opts in.
-import type { ExtensionAPI, ExtensionContext, ExtensionEvent } from "@oh-my-pi/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext as Ctx, ExtensionEvent } from "@oh-my-pi/pi-coding-agent";
 import { realpathSync, readSync, lstatSync, fstatSync, writeFileSync, renameSync, unlinkSync, readdirSync, linkSync, openSync, closeSync, fchmodSync, constants } from "node:fs";
 import { resolve, join, dirname, isAbsolute } from "node:path";
 import { tmpdir } from "node:os";
@@ -8,9 +8,11 @@ import { homedir } from "node:os";
 import pkg from "./package.json" with { type: "json" };
 import { createHash, randomBytes } from "node:crypto";
 import { Buffer } from "node:buffer";
+type Fields=Record<string,unknown>;
+type Manager=Ctx["sessionManager"];
 type Attr = Record<string,string|number|boolean>;
 type Span = {traceId:string;spanId:string;parentSpanId?:string;name:string;kind:number;startTimeUnixNano:string;endTimeUnixNano?:string;attributes?:unknown[];status?:{code:number;message?:string}};
-type Observation=(event:ExtensionEvent,ctx:ExtensionContext)=>void;
+type Observation=(event:ExtensionEvent,ctx:Ctx)=>void;
 type Receipt={state:JobState;source:JobSource;notify?:boolean;at:number;settledAtMs:number;durationMs:number;exitCode?:number|null;timedOut?:boolean|null};
 type FailureEvidence={timedOut?:boolean;exitCode?:number;timeoutSeconds?:number};
 type Ticket={hash:string;stamp:number;at:number;result?:Receipt;failure?:FailureEvidence|null};
@@ -19,7 +21,7 @@ type AnswerProof={owner:string;hash:string;at:number};
 type AnswerInbox={pending:Set<AnswerProof>;closed:boolean};
 type AnswerStatus="wait"|"notification"|"cancelled"|"unconfirmed";
 type TaskLaunch={call:string;state:"running"|"completed"|"cancelled"|"ambiguous"};
-function answerBodies(content:unknown,jobs:Record<string,unknown>[],notification:boolean){
+function answerBodies(content:unknown,jobs:Fields[],notification:boolean){
  const text=notification?content:Array.isArray(content)&&content.length===1&&content[0]?.type==="text"?content[0].text:undefined;
  if(typeof text!=="string"||text.length>reportLimit*8)return;
  if(notification){
@@ -67,20 +69,20 @@ function answerMatches(text:unknown,id:string,hash:string){
 }
 type JobSource="async"|"wait"|"cancel"|"bash"|"proc";
 type JobState="completed"|"failed"|"cancelled";
-type JobContext=Pick<ExtensionContext,"sessionManager">&Partial<Pick<ExtensionContext,"getAsyncJobSnapshot">>;
+type JobContext=Pick<Ctx,"sessionManager">&Partial<Pick<Ctx,"getAsyncJobSnapshot">>;
 type ReloadLink={index:number;proof:string;traceId:string;spanId:string;at:number;entryId?:string;failure?:FailureEvidence|null};
 type ReloadBatch={scope:string;at:number;offset:number;tail:string;links:ReloadLink[]};
 type AgentStream={
- parallel:(count:number)=>void;owns:(ctx:ExtensionContext)=>boolean;sampleFollow:()=>void;
- advisor:Observation;handoff:(message:WorkerReply,ctx:ExtensionContext)=>{content:WorkerReply["content"]}|undefined;
- handlers:Record<string,Observation>;identify:(ctx:ExtensionContext)=>void;close:(status:CaptureStatus,incomplete?:boolean)=>void;
- suspend:(ctx:ExtensionContext)=>void;
- journal:(ctx:ExtensionContext,baseline?:boolean,ranksOnly?:boolean,batch?:ReloadBatch)=>void;pollIdle:()=>void;pollRanks:()=>void;
+ parallel:(count:number)=>void;owns:(ctx:Ctx)=>boolean;sampleFollow:()=>void;
+ advisor:Observation;handoff:(message:WorkerReply,ctx:Ctx)=>{content:WorkerReply["content"]}|undefined;
+ handlers:Record<string,Observation>;identify:(ctx:Ctx)=>void;close:(status:CaptureStatus,incomplete?:boolean)=>void;
+ suspend:(ctx:Ctx)=>void;
+ journal:(ctx:Ctx,baseline?:boolean,ranksOnly?:boolean,batch?:ReloadBatch)=>void;pollIdle:()=>void;pollRanks:()=>void;
  discard:(reload?:boolean)=>void;recent:string[];readonly agentId?:string;readonly agentKind?:string;readonly run?:RunRef;readonly sid?:string;
  readonly usage:Record<string,number>;readonly runCount:number;readonly lastRequest?:UsageEvent;
 };
-function objectFields(value:unknown):Record<string,unknown>{
- return value!==null&&typeof value==="object"?value as Record<string,unknown>:{};
+function objectFields(value:unknown):Fields{
+ return value!==null&&typeof value==="object"?value as Fields:{};
 }
 const now=()=>(BigInt(Date.now())*1000000n).toString();
 const version=pkg.version;
@@ -94,7 +96,7 @@ function readText(v:any,depth=0):string {
  if(depth<3&&v && typeof v==="object")return readText(v.content??v.text,depth+1);
  return "";
 }
-function liveNotice(m:Record<string,unknown>,sid:string,agent:string|undefined,advice:boolean){
+function liveNotice(m:Fields,sid:string,agent:string|undefined,advice:boolean){
  if(m.display!==true||m.excludeFromContext||m.attribution!=="agent"||
   !Number.isSafeInteger(m.timestamp)||!num(m.timestamp))return;
  const d=objectFields(m.details),ids=new Set<string>(),states:unknown[]=[];
@@ -163,7 +165,7 @@ type Limits={system:number;input:number;output:number;args:number;result:number}
 type ClientConfig={
  schema:2;revision:string;identity:{user:string;device:string};project:string;validationProject:string;
  caps:Limits;retentionDays:number;budgets:{dailyUSD:number;monthlyUSD:number};
- phoenixOrigin:string;phoenixProjects?:Record<string,string>;promptVersion?:string;spotlightContent?:boolean;advisorUsage?:boolean;delegatedAnswerHandoff?:boolean;
+ phoenixOrigin:string;phoenixProjects?:Record<string,string>;promptVersion?:string;spotlightContent?:boolean;advisorUsage?:boolean;delegatedAnswerHandoff?:boolean;retryUnconfirmedTraces?:boolean;
 };
 type Installation={windows:boolean;instance:string;settingsFile:string;home:string;controlDir?:string};
 type Settings=Installation & {
@@ -187,11 +189,12 @@ function statOrMissing(path:string){
 export function parseSettings(source:string):ClientConfig {
  must(Buffer.byteLength(source)<=65536);
  const cfg:ClientConfig=JSON.parse(source.replace(/^\uFEFF/,""));
+ const flags=["spotlightContent","advisorUsage","delegatedAnswerHandoff","retryUnconfirmedTraces"] as const;
  shape(cfg,["schema","revision","identity","project","validationProject","caps","retentionDays","budgets","phoenixOrigin"],
-  ["promptVersion","phoenixProjects","spotlightContent","advisorUsage","delegatedAnswerHandoff"]);
- for(const key of ["spotlightContent","advisorUsage","delegatedAnswerHandoff"] as const){
-  if(cfg[key]===undefined)cfg[key]=true;
-  else must(typeof cfg[key]==="boolean");
+  ["promptVersion","phoenixProjects",...flags]);
+ for(const key of flags){
+  if(cfg[key]!==undefined)must(typeof cfg[key]==="boolean");
+  else if(key!=="retryUnconfirmedTraces")cfg[key]=true;
  }
  must(cfg.schema===2&&cleanId(cfg.revision)&&cleanId(cfg.project)&&cleanId(cfg.validationProject)&&cfg.project!==cfg.validationProject);
  shape(cfg.identity,["user","device"]);
@@ -285,7 +288,7 @@ function connection(dir:string){
  return {instance:value.instance as string,origin:url.origin,key:value.token as string,
   controlDir:value.controlDir as string|undefined,stamp:createHash("sha256").update(raw!).digest("hex")};
 }
-function approved(ctx:ExtensionContext,_cfg:Settings){
+function approved(ctx:Ctx,_cfg:Settings){
  return !!ctx?.agent?.kind&&!!ctx.cwd&&isAbsolute(ctx.cwd)&&process.env.NODE_TLS_REJECT_UNAUTHORIZED!=="0";
 }
 function stopReason(base:Installation & {source:string}){
@@ -319,7 +322,7 @@ type WorkerReply=Extract<ExtensionEvent,{type:"assistant_message"}>["message"];
 type ReportMark={timestamp:number;hash:string;manager:WeakRef<JobContext["sessionManager"]>};
 type HandoffPlan={trigger:"match_and_result"|"result";status:"preserved"|"already_present"|"disabled"|"over_limit";prior:string;timestamp:number;hash:string;offset:number};
 const reportLimit=32768;
-function plainReport(m:Record<string,unknown>){
+function plainReport(m:Fields){
  if(m.role!=="assistant"||m.stopReason!=="stop"||!Array.isArray(m.content)||m.content.length>32)return;
  let text:string|undefined;
  for(const block of m.content){
@@ -330,7 +333,7 @@ function plainReport(m:Record<string,unknown>){
  if(!text||text.length>reportLimit||!text.trim()||/^\s*(?:[\[{]|\x60{3}(?:json|yaml)\b)/i.test(text))return;
  return text;
 }
-function bashId(job:Record<string,unknown>,owner:string|undefined){
+function bashId(job:Fields,owner:string|undefined){
  if(job.ownerId!==undefined&&job.ownerId!==owner)return;
  const id=hostId(job.jobId);
  if(id&&job.type==="bash"&&(job.id===undefined||job.id===id))return id;
@@ -358,6 +361,12 @@ function earlierReport(manager:JobContext["sessionManager"],previous:ReportMark,
   if(!e||e.id!==id)return;
   id=hostId(e.parentId);
   if(e.type==="model_usage"||e.type==="custom"&&["spotlight:shape","spotlight:find"].includes(e.customType))continue;
+  if(e.type==="custom"&&e.customType==="date-cwd-reminder"){
+  const d=objectFields(e.data);
+  if((d.placement==="prefix"||d.placement==="control")&&
+  [d.conversation,d.turn,d.reminder].every(v=>typeof v==="string"&&v))continue;
+  return;
+  }
   if(e.type==="custom_message"&&e.customType==="async-result"&&!prior&&!jobs.size){
   if(seen.length>2||seen.length&&proof(e)!==seen.at(-1))return;
   matchPending=seen.length===2;
@@ -408,7 +417,7 @@ function attributesForIds(ids:Record<string,string|undefined>):Attr{
  return result;
 }
 const nonzeroExit=(code:unknown):code is number=>typeof code==="number"&&Number.isSafeInteger(code)&&code>0&&code<=255;
-function evalExit(details:Record<string,unknown>){
+function evalExit(details:Fields){
  const cells=details.cells;
  if(details.isError!==true||details.async!==undefined||details.aborted||details.cancelled||
   details.language!=="js"&&details.language!=="python"||
@@ -416,7 +425,7 @@ function evalExit(details:Record<string,unknown>){
  const cell=objectFields(cells[0]),exit=cell.exitCode;
  if(cell.status==="error"&&!cell.aborted&&!cell.cancelled&&nonzeroExit(exit))return {language:details.language,exit};
 }
-function intercepted(a:Attr,result:Record<string,unknown>){
+function intercepted(a:Attr,result:Fields){
  const input=a["input.value"],parts=result.content;
  if(a["omp.truncated"]||typeof input!=="string"||!input.startsWith("{")||
   result.isError===false||!Array.isArray(parts)||parts.length!==1||parts[0]?.type!=="text")return;
@@ -469,11 +478,11 @@ function cachePrice(usage:unknown,model:unknown){
 const priceEvidence=(value:unknown)=>num(value)===undefined?"missing":value===0?"ambiguous_zero":"positive";
 const journalKinds:Record<string,true>={model_usage:true,"spotlight:shape":true,"spotlight:find":true,"shake-delta-v1":true,
  tool_approval_requested:true,tool_approval_resolved:true,model_change:true,thinking_level_change:true};
-const rawCut=(sp:Record<string,unknown>)=>sp.tool==="read"&&Array.isArray(sp.steps)&&sp.steps.length===1&&sp.steps[0]==="raw-truncated";
+const rawCut=(sp:Fields)=>sp.tool==="read"&&Array.isArray(sp.steps)&&sp.steps.length===1&&sp.steps[0]==="raw-truncated";
 function inputBand(n:number|undefined){
  return n===undefined||!Number.isSafeInteger(n)?"unknown":n<=1024?"small":n<=4096?"medium":n<=16384?"large":"very_large";
 }
-function spotlightResult(sp:Record<string,unknown>){
+function spotlightResult(sp:Fields){
  const plain=num(sp.plainTokens),out=num(sp.outTokens);
  if(plain===undefined||out===undefined)return;
  const outcome=sp.holdout===true?"held_out":sp.gated===true?"gated":
@@ -499,7 +508,7 @@ function spotlightResult(sp:Record<string,unknown>){
 type SpillSession={
  file:string;sid:string;agent:string;depth:number;dir:string;scope:string;owner:string;project:string;
  activeRun?:RunRef;
- local:NonNullable<ExtensionContext["localProtocolOptions"]>;
+ local:NonNullable<Ctx["localProtocolOptions"]>;
  members:Map<string,SpillSession>;parent?:SpillSession;
 };
 type SpillRegistry=WeakMap<object,Map<string,SpillSession>>;
@@ -541,7 +550,7 @@ function liveBranch(session:SpillSession){
  }
  return false;
 }
-function spillLink(ctx:ExtensionContext,scope:string){
+function spillLink(ctx:Ctx,scope:string){
  try{
   const m=ctx.sessionManager,local=ctx.localProtocolOptions,agent=hostId(ctx.agent?.id),depth=ctx.agent?.depth;
   const sid=hostId(m.getSessionId());
@@ -564,7 +573,7 @@ function spillLink(ctx:ExtensionContext,scope:string){
   return {artifacts,spillSessions,proof:{file,sid,agent,depth,dir,scope,owner,local,members,parent}};
  }catch{return;}
 }
-function linkSpills(ctx:ExtensionContext,sid:string|undefined,scope:string,project:string):SpillSession|undefined{
+function linkSpills(ctx:Ctx,sid:string|undefined,scope:string,project:string):SpillSession|undefined{
  const link=spillLink(ctx,scope);
  if(!link||link.proof.sid!==sid)return;
  const {proof,spillSessions,artifacts}=link;
@@ -577,7 +586,7 @@ function linkSpills(ctx:ExtensionContext,sid:string|undefined,scope:string,proje
 function unlinkSpills(session?:SpillSession){
  if(session&&session.members.get(session.file)===session)session.members.delete(session.file);
 }
-function delegatedRoot(ctx:ExtensionContext,session:SpillSession|undefined,sid:string,dir:string,owner:unknown,root:string){
+function delegatedRoot(ctx:Ctx,session:SpillSession|undefined,sid:string,dir:string,owner:unknown,root:string){
  const m=ctx.sessionManager,artifacts=m.getArtifactManager?.();
  if(!session?.parent||session.owner!==owner||session.sid!==sid||session.dir!==dir||session.local!==ctx.localProtocolOptions||
   !artifacts||artifacts.dir!==root||artifacts.sessionDir!==dir||spillMembers(artifacts)!==session.members||
@@ -587,7 +596,7 @@ function delegatedRoot(ctx:ExtensionContext,session:SpillSession|undefined,sid:s
  return liveBranch(session);
 }
 type SpillResult={text?:string;reason?:"no_reference"|"invalid_reference"|"session_mismatch"|"unverified_delegation"|"artifact_unavailable"};
-function comparisonOwner(ctx:ExtensionContext,sid:string|undefined,session?:SpillSession):{
+function comparisonOwner(ctx:Ctx,sid:string|undefined,session?:SpillSession):{
  dir:string;root:string;short:boolean
 }|{reason:NonNullable<SpillResult["reason"]>}{
  try{
@@ -605,7 +614,7 @@ function comparisonOwner(ctx:ExtensionContext,sid:string|undefined,session?:Spil
   return {dir,root,short};
  }catch{return {reason:"artifact_unavailable"};}
 }
-function spotlightSpill(ctx:ExtensionContext,sid:string|undefined,url:unknown,session?:SpillSession):SpillResult{
+function spotlightSpill(ctx:Ctx,sid:string|undefined,url:unknown,session?:SpillSession):SpillResult{
  if(url==null)return {reason:"no_reference"};
  if(typeof url!=="string"||!/^local:\/\/(?:0|[1-9]\d{0,9})\.log$/.test(url))return {reason:"invalid_reference"};
  const scope=comparisonOwner(ctx,sid,session);
@@ -624,7 +633,7 @@ function readIdentity(cwd:string,path:string,selector=false){
  return digest(!file||file.replace(/^[a-z]:[\\/]/i,"").includes(":")||/[;,\r\n]/.test(file)?path:resolve(cwd,file));
 }
 type Bounds={first:number;last:number};
-function readBounds(details:Record<string,unknown>,sp:Record<string,unknown>):Bounds|undefined{
+function readBounds(details:Fields,sp:Fields):Bounds|undefined{
  const display=objectFields(details.displayContent),rows=display.lineNumbers;
  const page=objectFields(objectFields(objectFields(details.meta).truncation).shownRange);
  const original=objectFields(sp.original),lines=num(original.lines);
@@ -693,7 +702,7 @@ function rawReadTarget(path:string):RawTarget|undefined{
  if(last!==undefined&&(!Number.isSafeInteger(last)||last<=first))return;
  return {file,selector,first,last,skill,local};
 }
-function noteProof(d:Record<string,unknown>,file:string,root?:string){
+function noteProof(d:Fields,file:string,root?:string){
  const src=objectFields(objectFields(d.meta).source),dc=objectFields(d.displayContent);
  if(!root||src.type!=="internal"||src.value!==file||d.resolvedPath!==join(root,file.slice(8))||
   d.raw!==true||d.rowPrefixes!==false||typeof dc.text!=="string"||dc.text.length>4*1024*1024||
@@ -701,9 +710,15 @@ function noteProof(d:Record<string,unknown>,file:string,root?:string){
  return readDigest(d.resolvedPath+"\0"+dc.startLine+":"+d.totalLines+"\0"+dc.text);
 }
 type RawWindow={text?:string;candidate?:string;missing?:"raw_ranges_unavailable";ranges?:Bounds[]};
-function joinedProof(d:Record<string,unknown>,sp:Record<string,unknown>){
+function plainJoined(sp:Fields){
+ return sp.tool==="read"&&Array.isArray(sp.steps)&&sp.steps.length===1&&sp.steps[0]==="none"&&
+  sp.savedTokens===0&&Number.isSafeInteger(sp.inTokens)&&sp.inTokens===sp.plainTokens&&sp.plainTokens===sp.outTokens&&
+  sp.inChars===sp.plainChars&&sp.inChars===sp.outChars&&sp.original===undefined&&
+  !sp.holdout&&!sp.gated&&sp.request===undefined&&sp.cappedChars===undefined&&sp.cappedTokens===undefined;
+}
+function joinedProof(d:Fields,sp:Fields){
  const meta=objectFields(d.meta),src=objectFields(meta.source),o=objectFields(sp.original),target=objectFields(d.readTarget);
- if(!rawCut(sp)||d.raw!==true||d.rowPrefixes!==false||d.displayContent!==undefined||
+ if((!rawCut(sp)&&!plainJoined(sp))||d.raw!==true||d.rowPrefixes!==false||d.displayContent!==undefined||
   d.displayReadTargets!==undefined||meta.truncation!==undefined||src.type!=="path"||
   typeof src.value!=="string"||src.value.length>4096||!isAbsolute(src.value)||
   d.resolvedPath!==undefined&&d.resolvedPath!==src.value||
@@ -712,9 +727,9 @@ function joinedProof(d:Record<string,unknown>,sp:Record<string,unknown>){
   o.shapedUrl!==undefined&&(typeof o.shapedUrl!=="string"||o.shapedUrl.length>32))||
   ![sp.inChars,sp.outChars,sp.plainChars].every(Number.isSafeInteger))return;
  return readDigest(JSON.stringify([src.value,target.path,target.sel,o.url,o.shapedUrl,
-  sp.inChars,sp.outChars,sp.plainChars,sp.holdout===true]));
+  sp.inChars,sp.outChars,sp.plainChars,sp.holdout===true,plainJoined(sp)?sp.inTokens:null]));
 }
-function joinedHead(target:RawTarget,sp:Record<string,unknown>,visible:string){
+function joinedHead(target:RawTarget,sp:Fields,visible:string){
  const input=num(sp.inChars),at=visible.lastIndexOf("\n");
  if(!target.joined||!input||!Number.isSafeInteger(input)||input<=12000||input>4*1024*1024||
   visible.length!==sp.outChars||visible.length>=input||at<1||sp.request!==undefined)return false;
@@ -737,9 +752,10 @@ const hostFormats:Record<string,string>={"19.8.6":"base","19.8.7":"base","19.8.8
 function hostFormat(host?:string){
  return host&&Object.hasOwn(hostFormats,host)?hostFormats[host]:undefined;
 }
-function rawReadWindow(details:Record<string,unknown>,sp:Record<string,unknown>,visible:string,target:RawTarget,
+function rawReadWindow(details:Fields,sp:Fields,visible:string,target:RawTarget,
  cwd:string,host?:string,proof?:ReadProof,retained?:string,root?:string):RawWindow|undefined{
- if(!rawCut(sp)||sp.original!=null&&!retained||sp.cappedTokens!==undefined||sp.gated===true||
+ const intact=target.joined&&plainJoined(sp);
+ if((!rawCut(sp)&&!intact)||sp.original!=null&&!retained||sp.cappedTokens!==undefined||sp.gated===true||
   details.raw!==true||details.rowPrefixes!==false||details.displayReadTargets!==undefined)return;
  const held=sp.holdout===true,meta=objectFields(details.meta),source=objectFields(meta.source);
  const actual=objectFields(details.readTarget);
@@ -755,6 +771,8 @@ function rawReadWindow(details:Record<string,unknown>,sp:Record<string,unknown>,
  if(joined){
   if(target.inputMismatch||(early?target.folded||details.readTarget!==undefined:!split)||!fileProof||
   !proof||proof.exact!==readDigest(visible))return;
+  if(intact)return recent&&visible.length===sp.inChars&&visible.length<=12000&&!visible.includes("\r")&&
+  visible.split("\n",joined+2).length===joined+Number(visible.endsWith("\n"))?{ranges:target.ranges}:undefined;
   if(!held&&!retained)return {missing:"raw_ranges_unavailable",
   ranges:proof.expected===sp.outChars&&joinedHead(target,sp,visible)?[]:undefined};
  }
@@ -825,7 +843,7 @@ function rawReadWindow(details:Record<string,unknown>,sp:Record<string,unknown>,
  return {text};
 }
 
-function mappedBashBody(sp:Record<string,unknown>,raw:string|undefined,visible:string,proof:ReadProof,exit:unknown){
+function mappedBashBody(sp:Fields,raw:string|undefined,visible:string,proof:ReadProof,exit:unknown){
  const o=objectFields(sp.original),map=o.map,kept=o.kept,n=num(o.lines),end=num(sp.outChars);
  if(!raw||!proof||!end||end!==proof.expected||proof.exact!==readDigest(visible)||
   sp.holdout||sp.gated||sp.cappedTokens!==undefined||sp.inChars!==raw.length||o.windows!==undefined||
@@ -932,7 +950,7 @@ function conflictPreviews(raw:string,start:number,tail:string,n:number){
   (hasBase?"- base = "+(baseLabel||"(no label)")+"\n":"");
  return tail.slice(tail.indexOf("\n",1)+1).startsWith(labels+"NOTICE: Inspect a block by reading \x60conflict://<N>\x60");
 }
-function conflictWindow(details:Record<string,unknown>,sp:Record<string,unknown>,raw:string|undefined,visible:string){
+function conflictWindow(details:Fields,sp:Fields,raw:string|undefined,visible:string){
  const n=num(details.conflictCount),a=objectFields(sp.original),d=objectFields(details.displayContent);
  const size=num(sp.outChars),input=num(sp.inChars),map=a.map;
  if(!n||!Number.isSafeInteger(n)||n>32||!raw||d.text!==raw||details.rowPrefixes!==false||details.raw||
@@ -945,7 +963,7 @@ function conflictWindow(details:Record<string,unknown>,sp:Record<string,unknown>
  const offset=body.split("\n").length;
  return map.length===offset+tail.split("\n").length-1&&map.slice(offset).every(x=>x===null);
 }
-function deliveryNotice(cwd:string,name:string,details:Record<string,unknown>,sp:Record<string,unknown>,visible:string,raw?:string,failed=false){
+function deliveryNotice(cwd:string,name:string,details:Fields,sp:Fields,visible:string,raw?:string,failed=false){
  const size=num(sp.holdout===true?sp.plainChars:sp.outChars);
  if(name!==sp.tool||!size||!Number.isSafeInteger(size)||size>=visible.length||visible.length-size>4096)return;
  const tail=visible.slice(size);
@@ -997,7 +1015,7 @@ function deliveryNotice(cwd:string,name:string,details:Record<string,unknown>,sp
   if(page)return page.artifact?"artifact_paging":"paging";
  }
 }
-function readPaging(details:Record<string,unknown>,sp:Record<string,unknown>,visible:string,size:number,raw?:string){
+function readPaging(details:Fields,sp:Fields,visible:string,size:number,raw?:string){
  if(!Number.isSafeInteger(size)||size>=visible.length||visible.length-size>512)return;
  const tail=visible.slice(size),input=num(sp.inChars);
  const page=readPage(details,sp,raw);
@@ -1023,7 +1041,7 @@ function byteLabel(value:unknown){
   if(Number(n.toFixed(1))<1024||unit==="GB")return n.toFixed(1)+unit;
  }
 }
-function urlBytePage(details:Record<string,unknown>,sp:Record<string,unknown>|undefined,raw:string|undefined,
+function urlBytePage(details:Fields,sp:Fields|undefined,raw:string|undefined,
  first:number,last:number,bytes:number,totalBytes:number){
  const url=objectFields(objectFields(details.meta).source).value,original=objectFields(sp?.original);
  return details.kind==="url"&&details.truncated===true&&typeof url==="string"&&url===details.finalUrl&&
@@ -1031,7 +1049,7 @@ function urlBytePage(details:Record<string,unknown>,sp:Record<string,unknown>|un
   original.start===first&&original.lines===last&&!!raw&&raw.length===sp?.inChars&&raw.length<=bytes&&
   Buffer.byteLength(raw)===bytes&&raw.split("\n",last+1).length===last;
 }
-function readPage(details:Record<string,unknown>,sp?:Record<string,unknown>,raw?:string){
+function readPage(details:Fields,sp?:Fields,raw?:string){
  const meta=objectFields(details.meta),t=objectFields(meta.truncation),range=objectFields(t.shownRange);
  const first=num(range.start),last=num(range.end),total=num(t.totalLines);
  if(t.direction!=="head"||t.partialLine||t.artifactElidedBytes!=null||
@@ -1054,7 +1072,7 @@ function readPage(details:Record<string,unknown>,sp?:Record<string,unknown>,raw?
  return {first,last,total,artifact,byteArtifact:artifact!=null&&t.truncatedBy==="bytes",text:"Showing lines "+first+"-"+last+" of "+total+limit+". Use :"+(last+1)+"- to continue"+
   (artifact?". Read local://"+artifact+".log for full output":"")};
 }
-function columnNotice(name:string,details:Record<string,unknown>,sp:Record<string,unknown>,visible:string,raw?:string){
+function columnNotice(name:string,details:Fields,sp:Fields,visible:string,raw?:string){
  if(!raw||name!==sp.tool||(name!=="read"&&name!=="eval")||sp.gated===true||sp.cappedTokens!==undefined)return;
  const meta=objectFields(details.meta),c=objectFields(objectFields(meta.limits).columnTruncated);
  const width=num(c.maxColumn),range=objectFields(c.lines),first=num(range.first),last=num(range.last);
@@ -1154,7 +1172,7 @@ function readProof(text:string,expected?:number,controls=false,failedExit?:numbe
   both:final&&crlf?readDigest(body.replaceAll("\r\n","\n")):undefined};
 }
 type ReadProof=ReturnType<typeof readProof>;
-function shortRead(sp:Record<string,unknown>,details:Record<string,unknown>,visible:string,result:ReadProof){
+function shortRead(sp:Fields,details:Fields,visible:string,result:ReadProof){
  const held=sp.holdout===true,expected=num(held?sp.plainChars:sp.outChars);
  if(!expected||!Number.isSafeInteger(expected)||!visible||visible.length>=expected)return;
  if(visible.length>262144)return "unknown_short";
@@ -1179,7 +1197,7 @@ function differenceBand(n:number){
  return size===0?"0":size===1?"1":size<=5?"2-5":size<=32?"6-32":size<=128?"33-128":size<=512?"129-512":"over_512";
 }
 const candidateFooter=(n:unknown)=>n==="shell_reset"||n==="shell_busy"||n==="running_deadline"||n==="shell_compound";
-function deliveryEvidence(a:Attr,sp:Record<string,unknown>,visible:string,proof:ReadProof,raw?:string,notice?:string){
+function deliveryEvidence(a:Attr,sp:Fields,visible:string,proof:ReadProof,raw?:string,notice?:string){
  const expected=num(sp.holdout===true||sp.gated===true?sp.plainChars:sp.outChars);
  if(raw!==undefined)a["omp.spotlight.source_units"]=raw.length;
  a["omp.spotlight.delivery_units"]=visible.length;
@@ -1256,7 +1274,7 @@ function captureQuality(a:Attr,bufferFull=false,diagnostic?:string):Attr{
   "omp.spotlight.delivery_diagnostic":delivery==="ok_sanitized"?"result_controls":difference==="short"?diagnostic:undefined}),
   "omp.spotlight.delivery_status":delivery,"omp.spotlight.candidate_status":candidate};
 }
-function spotlightRanking(original:Record<string,unknown>){
+function spotlightRanking(original:Fields){
  const windows=original.windows??[original];
  if(!Array.isArray(windows)||windows.length>64)return;
  const accepted=["Spotlight","word overlap","Spotlight ÷ length^¼","Spotlight, section ÷ best section","Spotlight, block ÷ best block"];
@@ -1564,7 +1582,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
  let token="",enabled=false,paused=false,reasonOff="inactive",closed=false;
  let generation=0,sessionEpoch=0;
  let cancellation=new AbortController();
- let warnAt=0,notifyUI:ExtensionContext["ui"]|undefined,usageState="not checked";
+ let warnAt=0,notifyUI:Ctx["ui"]|undefined,usageState="not checked";
  let usageDeferred=0,usageSaturated=0,usageWriteFailures=0,usageLossWarnAt=-Infinity;
  const usageLost=()=>usageSaturated+usageWriteFailures;
  const usageCoverage=()=>usageLost()?` • incomplete local coverage: ${usageLost()} row(s) lost by this OMP instance`:"";
@@ -1754,7 +1772,9 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
  type Outcome={accepted:number;rejected:number;uncertain:number;result:string};
 
  const uncertain={traces:0,metrics:0};
+ const traceRetry=()=>!!cfg.config&&cfg.config.retryUnconfirmedTraces!==false;
  const history:string[]=[];
+ const connectCode=(v:unknown)=>typeof v==="string"&&/^(?:EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|ECONNREFUSED|ConnectionRefused|UND_ERR_CONNECT_TIMEOUT)$/.test(v);
  function reason(err:unknown,timer:AbortSignal){
   if(timer.aborted)return "timeout";
   let error=err;
@@ -1762,10 +1782,14 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   const e=error as {name?:unknown;code?:unknown;cause?:unknown};
   if(e.name==="TimeoutError")return "timeout";
   if(e.name==="AbortError")return "aborted";
-  if(error instanceof AggregateError)return "multiple-errors";
+  if(error instanceof AggregateError){
+  const a=error.errors;
+  return Array.isArray(a)&&a.length&&a.length<=8&&Array.from(a).every(x=>connectCode(x?.code))?"connect-failed":"multiple-errors";
+  }
   const code=typeof e.code==="string"&&e.code.length<=64?e.code:"";
-  if(/^(?:ETIMEDOUT|UND_ERR_(?:CONNECT|HEADERS|BODY)_TIMEOUT)$/.test(code))return "timeout";
-  if(/^(?:EAI_AGAIN|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|ECONNRESET|ECONNREFUSED|ECONNABORTED|EPIPE|ConnectionRefused|ConnectionClosed|SocketError|UND_ERR_SOCKET|EADDRNOTAVAIL|EMFILE|ENFILE|ENOBUFS|ENOMEM|EACCES|EPERM)$/.test(code))return code;
+  if(connectCode(code))return code;
+  if(/^(?:ETIMEDOUT|UND_ERR_(?:HEADERS|BODY)_TIMEOUT)$/.test(code))return "timeout";
+  if(/^(?:ENOTFOUND|ECONNRESET|ECONNABORTED|EPIPE|ConnectionClosed|SocketError|UND_ERR_SOCKET|EADDRNOTAVAIL|EMFILE|ENFILE|ENOBUFS|ENOMEM|EACCES|EPERM)$/.test(code))return code;
   if(/TLS|CERT|SSL|ISSUER/i.test(code))return "TLS";
   if(code==="UnexpectedRedirect"||code==="ERR_FR_TOO_MANY_REDIRECTS")return "redirect";
   if(error instanceof SyntaxError)return "invalid-json";
@@ -1774,7 +1798,9 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   return err instanceof TypeError?"fetch-type-error":"unknown-error";
  }
  function transportGroup(why:string){
-  if(/^(?:EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|ECONNREFUSED|ConnectionRefused)$/.test(why))return "connect";
+  if(connectCode(why)||why==="connect-failed")return "connect";
+  if(why==="multiple-errors")return "multiple";
+  if(why==="fetch-type-error")return "fetch_type";
   if(/^(?:ECONNRESET|ECONNABORTED|EPIPE|ConnectionClosed|SocketError|UND_ERR_SOCKET)$/.test(why))return "socket";
   if(/^(?:EADDRNOTAVAIL|EMFILE|ENFILE|ENOBUFS|ENOMEM)$/.test(why))return "local_resource";
   if(why==="EPERM"||why==="EACCES")return "denied";
@@ -1803,15 +1829,17 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   " attempts="+i.attempts+" unconfirmed="+i.unconfirmed+" rejected="+i.rejected+" issues="+i.issues+
   " laterAck="+(i.laterAck?"yes":"no")+"\n").join("");
  }
- const closing=new AbortController();
+ const closing=new AbortController(),cancelReplay=new AbortController();
+ let finalReplay:((epoch:number,wait:number)=>boolean)|undefined;
  const inflight=new Set<{signal:Signal;at:number}>();
  type DeliveryResult="accepted"|"rejected"|"unconfirmed"|"retried";
  type DeliveryClass=DeliveryResult|"recovered"|"partial";
- const interval=new Map<string,{signal:Signal;result:DeliveryClass;units:number;requests:number}>();
+ const interval=new Map<string,{signal:Signal;result:DeliveryClass;response?:string;units:number;requests:number}>();
  let sinceDelivery=now();
- function delivery(signal:Signal,result:DeliveryClass,units:number,requests=0){
+ function delivery(signal:Signal,result:DeliveryClass,units:number,requests=0,response?:string){
   if(!units&&!requests)return;
-  const key=signal+"/"+result,row=interval.get(key)??{signal,result,units:0,requests:0};
+  const key=signal+"/"+result,row=interval.get(key)??{signal,result,units:0,requests:0,response};
+  if(response&&row.response!==response)row.response="mixed";
   row.units+=units;row.requests+=requests;interval.set(key,row);
  }
  const deliveries=new Map<string,{signal:Signal;response:string;result:DeliveryResult;count:number}>();
@@ -1871,16 +1899,18 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   }
   const started=performance.now(),timer=AbortSignal.timeout(10000);
   const request=AbortSignal.any([timer,before.signal]),retry=AbortSignal.any([request,closing.signal]);
+  const replay=signal==="traces"?AbortSignal.any([request,cancelReplay.signal]):retry;
   const item={signal,at:queuedAt};
   if(!healthReport)inflight.add(item);
-  let attempts=0;
+  let attempts=0,replayed=false;
   const report=(msg:string,response:string,accepted=0,rejected=0)=>{
+  if(replayed)rejected=0;
   const unconfirmed=n-accepted-rejected;
   if(!healthReport){
   if(route===project&&before===cancellation){
   const ack=attempts>1?"recovered":"accepted";
-  delivery(signal,ack,accepted);delivery(signal,"rejected",rejected);delivery(signal,"unconfirmed",unconfirmed);
-  delivery(signal,unconfirmed?"unconfirmed":rejected?accepted?"partial":"rejected":ack,0,1);
+  delivery(signal,ack,accepted);delivery(signal,"rejected",rejected);delivery(signal,"unconfirmed",unconfirmed,0,response);
+  delivery(signal,unconfirmed?"unconfirmed":rejected?accepted?"partial":"rejected":ack,0,1,unconfirmed?response:undefined);
   }
   uncertain[signal]+=unconfirmed;
   account(signal,response,"accepted",accepted);
@@ -1894,14 +1924,17 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   recordIssue(source,msg,attempts,unconfirmed,rejected);
   return {accepted,rejected,uncertain:unconfirmed,result};
   };
-  async function retryable(attempt:number,group:string,hint:string|null=null){
-  if(healthReport||attempt>=2||retry.aborted||epoch!==sessionEpoch)return false;
+  async function retryable(attempt:number,group:string,hint:string|null=null,trace=false){
+  if(healthReport||replayed||attempt>=2)return false;
+  const control=trace?replay:retry;
+  const blocked=(ms:number)=>control.aborted||ms+performance.now()-started>=10000||
+  (trace&&finalReplay?!finalReplay(epoch,ms):epoch!==sessionEpoch);
   const wait=retryDelay(hint,attempt);
-  if(wait+performance.now()-started>=10000)return false;
-  await delay(wait,retry);
-  if(retry.aborted||epoch!==sessionEpoch||performance.now()-started>=10000||!valid())return false;
+  if(blocked(wait))return false;
+  await delay(wait,control);
+  if(blocked(0)||!valid())return false;
   account(signal,group,"retried",n);
-  delivery(signal,"retried",n,1);
+  delivery(signal,"retried",n,1,group);
   return true;
   }
   let phase="request";
@@ -1909,7 +1942,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   const body=JSON.stringify(payload);
   for(let attempt=0;;attempt++){
   phase="request";
-  const abort=attempt?retry:request;
+  const abort=replayed?replay:attempt?retry:request;
   let res:Response;
   try{
   attempts++;
@@ -1918,7 +1951,11 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   redirect:"error",keepalive:false,body,signal:abort});
   }catch(err){
   const why=reason(err,timer),group=transportGroup(why);
-  if(group==="connect"&&await retryable(attempt,group))continue;
+  const trace=signal==="traces"&&traceRetry()&&
+  (group==="socket"||group==="fetch_type"||group==="transport");
+  if((group==="connect"||trace)&&await retryable(attempt,group,null,trace)){
+  replayed=!!trace;continue;
+  }
   return report("request-"+why,group);
   }
   const code=res.status;
@@ -2092,9 +2129,9 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   values.push(...metricSeries({"omp.export.delivery":count},metricAttributes({"omp.export.signal":signal,
   "omp.export.response":response,"omp.export.result":result}),when,when));
   }
-  for(const {signal,result,units,requests} of interval.values()){
+  for(const {signal,result,response,units,requests} of interval.values()){
   values.push(...metricSeries({"omp.export.interval.units":units||undefined,"omp.export.interval.requests":requests||undefined},
-  metricAttributes({"omp.export.signal":signal,"omp.export.result":result}),when,sinceDelivery));
+  metricAttributes(attributesForIds({"omp.export.signal":signal,"omp.export.result":result,"omp.export.response":response})),when,sinceDelivery));
   }
   interval.clear();sinceDelivery=when;
   queueMetrics({metrics:values,count:values.length},true);
@@ -2127,7 +2164,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   }
   }
  },1500);timer.unref?.();
- function sessionTotals(ctx:ExtensionContext){
+ function sessionTotals(ctx:Ctx){
   const result:Record<string,number>={};
   try{
   const stats=ctx.sessionManager.getUsageStatistics?.();
@@ -2142,7 +2179,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   }catch{warnings++;}
   return result;
  }
- async function contextInfo(ctx:ExtensionContext){
+ async function contextInfo(ctx:Ctx){
   try{
   const summary=ctx.getContextUsage?.(), detail=await ctx.getContextBreakdown?.();
   const gauges={"omp.context.window_tokens":num(detail?.contextWindow)??num(summary?.contextWindow),
@@ -2157,7 +2194,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   return {gauges,categories};
   }catch{warnings++;return;}
  }
- async function sampleContext(ctx:ExtensionContext,traceId:string){
+ async function sampleContext(ctx:Ctx,traceId:string){
   const epoch=sessionEpoch,mark=cancellation,info=await contextInfo(ctx);
   const authorized=()=>epoch===sessionEpoch&&mark===cancellation&&allowed(ctx,cfg);
   if(!info||!active()||!authorized())return;
@@ -2181,7 +2218,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   store?.delete(manager);
   return batch;
  }
- async function enable(ctx:ExtensionContext,batch?:ReloadBatch){
+ async function enable(ctx:Ctx,batch?:ReloadBatch){
   notifyUI=ctx.ui;
   if(active()||paused||closed)return;
   const why=denial(cfg);
@@ -2220,13 +2257,13 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
  const links:string[]=[];
  const journalSeen=new Set<string>();
  const approvals=new Map<string,number>();
- let spotlightSession:Record<string,unknown>|undefined;
+ let spotlightSession:Fields|undefined;
  let spillSession:SpillSession|undefined;
  let taskRoute:"matched"|"inherited"|"unreported"="unreported";
  type Cursor={offset:number;tail?:string};
  const ledgerCursor:Cursor={offset:0},rankCursor:Cursor={offset:0};
  let journalReady=false,rankBatch=0;
- let currentManager:WeakRef<ExtensionContext["sessionManager"]>|undefined;
+ let currentManager:WeakRef<Manager>|undefined;
  let inputOwner:typeof currentManager;
  let root:string|undefined,runRef:RunRef|undefined;
  let sid:string|undefined,agentId:string|undefined,parentAgentId:string|undefined,entryId:string|undefined;
@@ -2253,7 +2290,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   }
   taskLaunches.clear();parentAnswers=undefined;
  }
- function observeAnswers(raw:Record<string,unknown>,notification:boolean){
+ function observeAnswers(raw:Fields,notification:boolean){
   const inbox=runRef?.answers;
   if(!inbox||inbox.closed)return;
   const frame=raw.type==="custom"&&raw.customType==="job_result";
@@ -2300,7 +2337,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   answerReceipt(j.status==="cancelled"?"cancelled":notification?"notification":"wait");
   }
  }
- function handoff(m:WorkerReply,ctx:ExtensionContext){
+ function handoff(m:WorkerReply,ctx:Ctx){
   if(!run||!previousReport||!sid||!cfg.config||agentKind!=="sub"||!agentId||agentId==="advisor"||
   !parentAgentId||!agentDepth||ctx.agent?.depth!==agentDepth||hostId(ctx.agent?.name)!==agentName||!parentRef||
   ctx.sessionManager!==currentManager?.deref()||!owns(ctx)||!Number.isSafeInteger(m.timestamp)||
@@ -2375,7 +2412,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   currentInput(input+sep+part,inputSource===source?source:"mixed",inputUnits+sep.length+units,inputNotice);inputLimited=limited;
  }
  const noticeKeys=new Set<string>(),reportCards:string[]=[];
- function noticeInput(m:Record<string,unknown>,ctx:ExtensionContext){
+ function noticeInput(m:Fields,ctx:Ctx){
   if(!turn||llm||turnStop||!sid||inputOwner?.deref()!==ctx.sessionManager)return;
   const item=liveNotice(m,sid,agentId,cfg.config?.advisorUsage===true);
   if(!item||noticeKeys.has(item.key))return;
@@ -2428,7 +2465,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   "omp.spotlight.attributed.delivered_tokens":cut.delivered},cut.start,
   {...cut.dims,"omp.spotlight.scoring":rank.status??"unknown"},cut.trace);
  }
- type Launch={traceId:string;spanId:string;session:string;manager:WeakRef<ExtensionContext["sessionManager"]>;
+ type Launch={traceId:string;spanId:string;session:string;manager:WeakRef<Manager>;
   job:string;at:number};
  type Retired="expired"|"capacity"|"ambiguous"|"cancelled"|"unconfirmed"|"resolved";
  const launches=new Map<string,Launch>(),retired=new Map<string,Retired>();
@@ -2444,7 +2481,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   openJobs=pendingJobs.size;
   recordMetrics({"omp.bash.background_open":openJobs},now());
  }
- function jobFrame(raw:Record<string,unknown>,manager:JobContext["sessionManager"]){
+ function jobFrame(raw:Fields,manager:JobContext["sessionManager"]){
   const data=objectFields(raw.data),result=objectFields(data.result);
   const details=objectFields(result.details),job=objectFields(details.async);
   const id=bashId(job,agentId),call=toolId(data.toolCallId),at=isoTime(raw.timestamp);
@@ -2465,7 +2502,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   holder.failure=null;
   }else holder.failure={timedOut,exitCode,timeoutSeconds};
  }
- function jobFailure(j:Record<string,unknown>,frame?:FailureEvidence|null){
+ function jobFailure(j:Fields,frame?:FailureEvidence|null){
   const direct=nonzeroExit(j.exitCode)?j.exitCode:undefined;
   if(j.timedOut===true||direct)
   return {cause:j.timedOut===true?"timeout":"nonzero_exit",source:"delivery",exitCode:direct};
@@ -2495,7 +2532,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   item?String(BigInt(item.at)*1000000n):now(),{"omp.job.outcome":outcome,...(source?{"omp.job.source":source}:{}),
   ...(cause?{"omp.tool.failure_cause":cause}:{})},item?.traceId);
  }
- function settleJob(item:PendingJob,outcome:JobState,source:JobSource,j:Record<string,unknown>,at:number,handoff=false){
+ function settleJob(item:PendingJob,outcome:JobState,source:JobSource,j:Fields,at:number,handoff=false){
   const settled=num(j.settledAtMs),duration=num(j.durationMs);
   const hasTime=settled!==undefined&&Number.isSafeInteger(settled);
   if(hasTime&&settled<item.at)return;
@@ -2540,7 +2577,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   if(launches.has(call)||retired.has(call)||rankParents.has(call)||tools.has(call))retire(call,"ambiguous");
   for(const item of pendingJobs.values())if(item.call===call)endJob("ambiguous",item);
  }
- function rememberLaunch(call:string|undefined,id:unknown,s:Span,ctx:ExtensionContext,waitForRank:boolean){
+ function rememberLaunch(call:string|undefined,id:unknown,s:Span,ctx:Ctx,waitForRank:boolean){
   expireLaunches();
   if(!call){endJob("unconfirmed");return;}
   const job=hostId(id);
@@ -2569,7 +2606,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   if(waitForRank)launches.set(call,item);
   pendingJobs.set(hash,item);openJobs=-1;
  }
- function observeJobs(raw:Record<string,unknown>,delivery:boolean,baseline:boolean,ctx:JobContext){
+ function observeJobs(raw:Fields,delivery:boolean,baseline:boolean,ctx:JobContext){
   const msg=delivery?raw:objectFields(raw.message);
   const asyncResult=delivery||msg.role==="custom"&&msg.customType==="async-result";
   if(!asyncResult&&msg.role!=="toolResult")return;
@@ -2632,7 +2669,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
  type AdvisorCall={span:Span;name:string;failed?:boolean;ranked?:boolean;conflict?:boolean};
  const advisors=new Map<string,AdvisorCall>();
  const advisorIdentity=()=>({sid,root,agentId:"advisor",agentName:"advisor",agentKind:"sub",parentAgentId:agentId,agentDepth:0});
- function advisor(e:ExtensionEvent,ctx:ExtensionContext){
+ function advisor(e:ExtensionEvent,ctx:Ctx){
   const a=ctx.agent;
   if(!sid||!agentId||a?.kind!=="sub"||a.id!=="advisor"||a.name!=="advisor"||a.depth!==0||
   a.parentId!==agentId||ctx.sessionManager!==currentManager?.deref()||ctx.sessionManager.getSessionId()!==sid||
@@ -2686,7 +2723,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
  }
  type LateCall={conversation:string;entry:string;request?:string;from:number;name:string;parent:RunRef;conflict?:boolean;
   result?:{id:string;parentId:string;end:number;failed:boolean}};
- type LateShape=Shape&{after:number;deadline:number;manager:WeakRef<ExtensionContext["sessionManager"]>};
+ type LateShape=Shape&{after:number;deadline:number;manager:WeakRef<Manager>};
  const requests=new Map<string,string>();
  const lateCalls=new Map<string,LateCall>(),lateShapes=new Map<string,LateShape>(),lateSeen=new Map<string,number>();
  function settleAdvisors(final=false){
@@ -2804,14 +2841,15 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   follow.set(path,item);
   if(follow.size===1)sampleFollow();
  }
- function compareResult(ctx:ExtensionContext,parent:Span,sp:Record<string,unknown>,visible:string,
-  shaped:NonNullable<ReturnType<typeof spotlightResult>>,name:string,details:Record<string,unknown>,path?:string,rawTarget?:RawTarget,failed=false,proof?:ReadProof){
+ function compareResult(ctx:Ctx,parent:Span,sp:Fields,visible:string,
+  shaped:NonNullable<ReturnType<typeof spotlightResult>>,name:string,details:Fields,path?:string,rawTarget?:RawTarget,failed=false,proof?:ReadProof){
   const layout=name==="read"&&rawCut(sp)?!rawTarget?"other":rawTarget.joined?"joined":rawTarget.skill?"skill":rawTarget.local?"local":"single":undefined;
   const dims={"gen_ai.tool.name":name,...shaped.dims,...attributesForIds({"omp.spotlight.raw_layout":layout})};
   let hidden:Set<string>|undefined,notice:string|undefined,consistent=true,comparisonDims:Attr|undefined,selection:Bounds[]|undefined;
   if(cfg.config?.spotlightContent===true){
   const original=objectFields(sp.original),held=shaped.outcome==="held_out"||shaped.outcome==="gated";
-  const rejected=layout==="other"&&sp.original!=null||layout==="joined"&&
+  const intact=!failed&&rawTarget?.joined&&plainJoined(sp);
+  const rejected=layout==="other"&&sp.original!=null||(layout==="joined"||intact)&&
   (!rawTarget?.snapshot||rawTarget.inputMismatch||rawTarget.snapshot!==joinedProof(details,sp));
   const before=rejected?{text:undefined,reason:"unverified_selection"}:spotlightSpill(ctx,sid,original.url,spillSession);
   const declared=held?sp.plainChars:sp.outChars;
@@ -2819,7 +2857,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   ?formattedRead(proof,visible,before.text??objectFields(details.displayContent).text):undefined;
   let display:ReturnType<typeof rawReadWindow>;
   if(name==="read"&&path&&rawTarget&&before.reason==="no_reference"&&
-  (held||shaped.outcome==="applied")&&sp.original==null){
+  (held||shaped.outcome==="applied"||intact)&&sp.original==null){
   const owner=comparisonOwner(ctx,sid,spillSession);
   if("reason" in owner)before.reason=owner.reason;
   else if(agentKind==="sub"&&!spillSession?.parent)before.reason="unverified_delegation";
@@ -2916,7 +2954,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   Object.assign(a,dims,{"omp.eval.outcome":outcome});
   recordMetrics(series,s.startTimeUnixNano,dims,s.traceId,true);
  }
- type PendingReply={span:Span;attrs:Attr;row:UsageEvent;manager:ExtensionContext["sessionManager"];
+ type PendingReply={span:Span;attrs:Attr;row:UsageEvent;manager:Manager;
   timestamp:number;before?:string;stop?:StopLabel;failed:boolean;series:Record<string,number|undefined>;dims:Attr};
  let pendingReply:PendingReply|undefined,turnLeaf:string|undefined;
  function persistedReply(p:PendingReply){
@@ -2964,10 +3002,10 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   }
   finishChat(p.span,p.attrs,p.failed,p.series,p.dims);saveUsage(p.row);
  }
- function readEntry(ctx:ExtensionContext){
+ function readEntry(ctx:Ctx){
   try{return hostId(ctx.sessionManager?.getLeafId?.());}catch{return;}
  }
- function identify(ctx:ExtensionContext){
+ function identify(ctx:Ctx){
   try{sid=hostId(ctx.sessionManager?.getSessionId?.());}catch{sid=undefined;}
   inputOwner=currentManager=ctx.sessionManager?new WeakRef(ctx.sessionManager):undefined;
   root=sid;entryId=readEntry(ctx);
@@ -3005,7 +3043,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   else usageState=write==="cleanup failed"?"maintenance incomplete":"ready";
   }catch{reportUsageLoss(false);}
  }
- function observeEntry(kind:string,raw:Record<string,unknown>){
+ function observeEntry(kind:string,raw:Fields){
   const d=objectFields(raw.data),at=isoTime(raw.timestamp),started=Number.isFinite(at)?String(BigInt(at)*1000000n):now(),trace=run?.traceId;
   const emit=(values:Record<string,number|undefined>,dims:Attr)=>recordMetrics(values,started,dims,trace);
   if(kind==="shake-delta-v1"){
@@ -3116,9 +3154,9 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   emit({"omp.thinking.changes":1},{"omp.thinking.level":label(raw.thinkingLevel)??"off"});
   }
  }
- type ModelEntry=Extract<ReturnType<ExtensionContext["sessionManager"]["getEntries"]>[number],{type:"model_usage"}>;
+ type ModelEntry=Extract<ReturnType<Manager["getEntries"]>[number],{type:"model_usage"}>;
  type AdvisorSource={sid:string;at:number;requestId?:string;responseId?:string;http?:number;classification?:string};
- let lastRun:(RunRef&{start:number;end:number;manager?:WeakRef<ExtensionContext["sessionManager"]>})|undefined;
+ let lastRun:(RunRef&{start:number;end:number;manager?:WeakRef<Manager>})|undefined;
  function auxiliary(item:Omit<ModelEntry,"type"|"usage">&{usage:unknown},source?:AdvisorSource){
   const id=hostId(item.id),purpose=label(item.purpose)??"other";
   if(!id)return;
@@ -3248,7 +3286,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   parent:{traceId:parent.traceId,spanId:parent.spanId,session:root}});
   }
  }
- function advisorUsage(manager:ExtensionContext["sessionManager"],baseline=false){
+ function advisorUsage(manager:Manager,baseline=false){
   if(cfg.config?.advisorUsage!==true||!sid)return;
   if(baseline){advisorOffsets.clear();armedAt=Date.now();}
   if(!armedAt)return;
@@ -3314,7 +3352,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   const sessionManager=currentManager?.deref();
   if(!run&&sid&&journalReady&&sessionManager)journal({sessionManager});
  }
- function pollRanks(ctx?:Pick<ExtensionContext,"sessionManager">){
+ function pollRanks(ctx?:Pick<Ctx,"sessionManager">){
   if(!ctx&&advisorPending&&!run){advisorPending=false;pollIdle();}
   else if(!ctx&&armedAt&&(lateShapes.size||run&&Date.now()>=nextAdvisorPoll)){
   const manager=currentManager?.deref();
@@ -3338,7 +3376,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   if(typeof entry.timestamp!=="string"||!Number.isFinite(Date.parse(entry.timestamp)))return;
   return {call,hash:digest(id),proof:digest(JSON.stringify([entry.id,entry.parentId,entry.timestamp,id,call,job.ownerId]))};
  }
- function suspend(ctx:ExtensionContext){
+ function suspend(ctx:Ctx){
   const scope=reloadScope(),manager=ctx.sessionManager;
   if(!scope||!pendingJobs.size||!journalReady||!owns(ctx)||manager!==currentManager?.deref()||
   !allowed(ctx,cfg)||!active())return;
@@ -3499,7 +3537,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   attempt=1;retrySettled=false;terminal=undefined;clearRequest();lastRequest=undefined;fallbackApplied=false;
  }
  const handlers:Record<string,Observation>=Object.create(null);
- function listen<K extends ExtensionEvent["type"]>(name:K,fn:(e:Extract<ExtensionEvent,{type:K}>,ctx:ExtensionContext)=>void){
+ function listen<K extends ExtensionEvent["type"]>(name:K,fn:(e:Extract<ExtensionEvent,{type:K}>,ctx:Ctx)=>void){
   handlers[name]=(e,ctx)=>{
   if(!run&&!outsideRun.includes(name))return;
   if(!run&&name==="message_end"&&!("message" in e&&e.message?.role==="user"))return;
@@ -3984,7 +4022,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   currentInput(text,"tool_results",units);emptyInput=why;inputLimited=limited;
   }
  });
- function contextTokens(ctx:ExtensionContext){
+ function contextTokens(ctx:Ctx){
   try{return num(ctx.getContextUsage?.()?.tokens);}catch{return undefined;}
  }
  listen("auto_compaction_start",(e,ctx)=>{
@@ -4010,7 +4048,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   }
   if(after!==undefined)a["omp.compaction.tokens_after"]=after;
  }
- function measureCompact(s:Span,ctx:ExtensionContext){
+ function measureCompact(s:Span,ctx:Ctx){
   const a=fields.get(s)!,before=num(a["omp.compaction.tokens_before"]);
   let after=num(a["omp.compaction.tokens_after"]);
   if(after===undefined){
@@ -4135,7 +4173,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   }
   close(outcome==="error"||outcome==="aborted"?outcome:outcome==="toolUse"?"aborted":outcome?"ok":"unknown");void flush();
  });
- function owns(ctx:ExtensionContext){
+ function owns(ctx:Ctx){
   try{return agentKind===ctx.agent?.kind&&agentId===hostId(ctx.agent?.id)&&
   parentAgentId===hostId(ctx.agent?.parentId)&&(!sid||sid===ctx.sessionManager.getSessionId());}
   catch{return false;}
@@ -4147,10 +4185,10 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
  }
  let primary=makeStream();
  const children=new Map<string,AgentStream>();
- function childId(ctx:ExtensionContext){
+ function childId(ctx:Ctx){
   return ctx.agent?.kind==="sub"&&primary.agentKind!=="sub"?hostId(ctx.agent.id):undefined;
  }
- function openChild(id:string,ctx:ExtensionContext){
+ function openChild(id:string,ctx:Ctx){
   if(!active()||!allowed(ctx,cfg))return;
   if(children.size>=256&&!children.has(id)){dropped++;alert("too many active subagents");return;}
   const old=children.get(id);
@@ -4166,7 +4204,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   for(const c of children.values())c.discard(reload);
   primary.discard(reload);children.clear();primary=makeStream();probeId=lastProbe="";lastTrace="-";advisorToolEvents=0;
  }
- async function change(event:{type:string},ctx:ExtensionContext){
+ async function change(event:{type:string},ctx:Ctx){
   const child=childId(ctx);
   if(child&&primary.agentKind){openChild(child,ctx);return;}
   const prior=takeReload(ctx.sessionManager);
@@ -4246,10 +4284,21 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   if(reload)try{primary.suspend(ctx);}catch{warnings++;alert("Bash reload cutoff");}
   else takeReload(ctx.sessionManager);
   }
-  closeSession(reload);await drain(1500);closed=true;stop("closed");
+  const deadline=performance.now()+1500,epoch=sessionEpoch;
+  if(!reload&&ctx&&cfg.config&&allowed(ctx,cfg)){
+  finalReplay=(e,ms)=>sessionEpoch===epoch+1&&(e===epoch||e===sessionEpoch)&&
+  deadline-performance.now()>ms+100&&allowed(ctx,cfg);
+  }else cancelReplay.abort();
+  closeSession(reload);await drain(deadline-performance.now());
+  if(deadline-performance.now()>100&&ctx&&cfg.config&&active()&&allowed(ctx,cfg)&&
+  [...interval.values()].some(r=>r.result!=="accepted")){
+  heartbeat(dropped+metricDrops,uncertain.traces+uncertain.metrics);
+  await drain(deadline-performance.now());
+  }
+  finalReplay=undefined;closed=true;stop("closed");
  });
  const state=()=>active()?"active":("off ("+reasonOff+")");
- const tell=(ctx:ExtensionContext,message:string,level:"info"|"warning"|"error"="info")=>ctx.ui.notify(message,level);
+ const tell=(ctx:Ctx,message:string,level:"info"|"warning"|"error"="info")=>ctx.ui.notify(message,level);
  function nativeState(){
   if(process.env.OTEL_SDK_DISABLED?.toLowerCase()==="true"||process.env.OTEL_TRACES_EXPORTER==="none")return "disabled by environment";
   const hint=process.env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT||process.env.OTEL_EXPORTER_OTLP_ENDPOINT?
@@ -4260,11 +4309,11 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   if(!args.trim())return daysDefault;
   const raw=args.trim();return /^\d{1,2}$/.test(raw)&&Number(raw)>=1&&Number(raw)<=90?Number(raw):0;
  }
- function allowLocalReport(ctx:ExtensionContext){
+ function allowLocalReport(ctx:Ctx){
   active();
   return !!cfg.settingsFile&&allowed(ctx,cfg)&&!denial(cfg);
  }
- function reportRows(ctx:ExtensionContext,days:number){
+ function reportRows(ctx:Ctx,days:number){
   if(!days){tell(ctx,"Use a window of 1–90 days.","warning");return;}
   if(!allowLocalReport(ctx)){
   tell(ctx,"Local reports require an installed client with valid settings and no persistent stop.","warning");return;
@@ -4290,7 +4339,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
  };
  type Action={
   name:string;description:string;parameter?:"days"|"trace-id";modes?:Record<string,string>;
-  run:(ctx:ExtensionContext,arg:string)=>void|Promise<void>;
+  run:(ctx:Ctx,arg:string)=>void|Promise<void>;
  };
  const actions:Action[]=[
   {name:"status",description:"Show delivery acknowledgments, queue and drops",run:showStatus},
@@ -4320,7 +4369,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   const parameter=action.parameter??Object.keys(action.modes??{}).join("|");
   return "/otel "+action.name+(parameter?` [${parameter}]`:"");
  }
- function showHelp(ctx:ExtensionContext){
+ function showHelp(ctx:Ctx){
   tell(ctx,actions.map(action=>`${syntax(action)} — ${action.description}`).join("\n"));
  }
  pi.registerCommand("otel",{
@@ -4362,11 +4411,11 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   await action.run(ctx,arg);
   },
  });
- function showDoctor(ctx:ExtensionContext){
+ function showDoctor(ctx:Ctx){
   const local=cfg.config?"ready":"missing or invalid", central=control(cfg,cfg.source);
-  tell(ctx,`OTel ${version} doctor • OMP ${ompVersion??"unknown"} • delivery evidence=${testedDelivery?"verified":"limited (unqualified native format)"} • installed settings=${local} (${cfg.reason}) • central control=${central} • exporter=${state()} • native traces=${nativeState()} • usage=${usageState}${usageCoverage()} • Spotlight originals=${cfg.config?.spotlightContent?"enabled":"off"} • advisor usage=${cfg.config?.advisorUsage?"enabled":"off"} • delegated answer handoff=${repairEnabled()?"enabled (set delegatedAnswerHandoff to false to opt out)":"off"}. Use /otel health for storage monitoring or /otel test for transport.`);
+  tell(ctx,`OTel ${version} doctor • OMP ${ompVersion??"unknown"} • delivery evidence=${testedDelivery?"verified":"limited (unqualified native format)"} • installed settings=${local} (${cfg.reason}) • central control=${central} • exporter=${state()} • trace replay=${traceRetry()?"once":"off"} • native traces=${nativeState()} • usage=${usageState}${usageCoverage()} • Spotlight originals=${cfg.config?.spotlightContent?"enabled":"off"} • advisor usage=${cfg.config?.advisorUsage?"enabled":"off"} • delegated answer handoff=${repairEnabled()?"enabled (set delegatedAnswerHandoff to false to opt out)":"off"}. Use /otel health for storage monitoring or /otel test for transport.`);
  }
- function showHealth(ctx:ExtensionContext){
+ function showHealth(ctx:Ctx){
   if(!cfg.controlDir){tell(ctx,"OTel backend health unavailable: central control not configured. /otel test checks transport only.","warning");return;}
   const central=control(cfg,cfg.source);
   if(!approvedControl.includes(central)){tell(ctx,"OTel backend health unavailable: "+central,"warning");return;}
@@ -4380,7 +4429,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   tell(ctx,`OTel backend ${r.ok?"healthy":"unhealthy"} • checked ${r.checkedAt} • ${r.latencyMs} ms`,r.ok?"info":"warning");
   }catch{tell(ctx,"OTel backend health report invalid or unreadable.","warning");}
  }
- function showTrace(ctx:ExtensionContext,arg:string){
+ function showTrace(ctx:Ctx,arg:string){
   if(!active()||!allowed(ctx,cfg)){tell(ctx,"Trace links require an active session.","warning");return;}
   const trace=arg||lastTrace;
   if(!hexId(trace)||(trace!==lastTrace&&trace!==lastProbe&&!primary.recent.includes(trace))){tell(ctx,"No matching local trace. Use /otel session for recent trace IDs.","warning");return;}
@@ -4389,17 +4438,17 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   const suffix=projectId?`/projects/${encodeURIComponent(projectId)}/traces/${trace}`:`/redirects/traces/${trace}`;
   tell(ctx,`OTel trace ${trace} • project=${target} • ${phoenix?phoenix+suffix+" (link does not verify storage)":"configure a trusted phoenixOrigin for a direct link"}.`);
  }
- function explain(ctx:ExtensionContext){
+ function explain(ctx:Ctx){
   const why=denial(cfg)??cfg.reason;
   tell(ctx,`OTel ${state()} • full local capture • route=${why} • project=${project} • revision=${cfg.revision} • runtime=${runtime} • usage retention=${cfg.config?.retentionDays??30}d • native traces=${nativeState()}. OMP identifiers and text are recorded; the client sends content as is, including possible secrets. Server retention is independent.`);
  }
- function showCost(ctx:ExtensionContext,args:string){
+ function showCost(ctx:Ctx,args:string){
   const days=reportArgs(args,7),rows=reportRows(ctx,days);if(!rows)return;
   const s=totals(rows);
   const auxiliary=rows.filter(row=>row.purpose).length;
   tell(ctx,`OTel local estimated cost (${days}d) USD ${rows.length===s.missingCost?"unknown":s.usd.toFixed(6)} • responses=${rows.length-auxiliary} tokens=${rows.length===s.missingTokens?"unknown":s.tokens} auxiliary=${auxiliary} missingCost=${s.missingCost} missingTokens=${s.missingTokens} • retained rows only, not provider billing.${usageCoverage()}`);
  }
- function showBudget(ctx:ExtensionContext){
+ function showBudget(ctx:Ctx){
   const limits=cfg.config?.budgets;
   if(!limits){tell(ctx,"OTel budgets not configured in the installed settings.");return;}
   const rows=reportRows(ctx,32);if(!rows)return;
@@ -4414,7 +4463,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   });
   tell(ctx,"OTel budget (UTC; advisory, local retained usage only) • "+lines.join(" • ")+usageCoverage());
  }
- function compare(ctx:ExtensionContext,args:string){
+ function compare(ctx:Ctx,args:string){
   const days=reportArgs(args,7),rows=reportRows(ctx,days);if(!rows)return;
   const groups=new Map<string,UsageEvent[]>();
   for(const row of rows){
@@ -4427,7 +4476,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   });
   tell(ctx,`OTel model comparison (${days}d, up to 20 models; observed, not controlled)${usageCoverage()}\n${items.join("\n")||"No retained responses."}`);
  }
- function exportUsage(ctx:ExtensionContext){
+ function exportUsage(ctx:Ctx){
   if(!allowLocalReport(ctx)){tell(ctx,"Export requires valid installed settings and no persistent stop.","warning");return;}
   try{
   primary.journal(ctx);
@@ -4439,11 +4488,11 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   tell(ctx,"Could not write local usage export: ledger "+usageState+"."+usageCoverage(),"error");
   }
  }
- async function resume(ctx:ExtensionContext){
+ async function resume(ctx:Ctx){
   if(!allowed(ctx,cfg)||ctx.isIdle?.()===false){tell(ctx,"Resume from an idle OMP session.","warning");return;}
   paused=false;await enable(ctx);tell(ctx,"OTel "+state());
  }
- function pause(ctx:ExtensionContext,mode:string){
+ function pause(ctx:Ctx,mode:string){
   if(mode==="persistent"){
   paused=true;stop("paused");
   try{
@@ -4457,21 +4506,21 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   }
   paused=true;stop("paused");ctx.ui.notify("OTel paused until /otel on or restart. In-flight requests may complete. Separate native exporters are unaffected.","info");
  }
- function showSession(ctx:ExtensionContext){
+ function showSession(ctx:Ctx){
   tell(ctx,`session=${primary.sid??"-"} agent=${primary.agentId??"-"} runs=${primary.runCount} advisorToolEvents=${advisorToolEvents} probe=${lastProbe||"-"} validation=${probeId||"-"} recent=${primary.recent.join(" ")}`);
  }
- function showRequest(ctx:ExtensionContext){
+ function showRequest(ctx:Ctx){
   const r=primary.lastRequest;
   if(!r){tell(ctx,"No captured assistant response in this session.");return;}
   tell(ctx,`OTel request=${r.requestId??"-"} response=${r.responseId??"-"} trace=${r.trace} span=${r.spanId} entry=${r.entryId??"-"} • ${r.provider}/${r.requestedModel??r.model} • reported=${r.model} upstream=${r.upstreamProvider??"-"}/${r.upstreamModel??"-"} tier=${r.serviceTier??"-"} • ${r.status} ${r.durationMs}ms ttft=${r.ttftMs??"-"}ms retries=${r.providerRetries??"-"}`);
  }
- async function showContext(ctx:ExtensionContext){
+ async function showContext(ctx:Ctx){
   const info=await contextInfo(ctx);
   if(!info||!Object.values(info.gauges).some(v=>v!==undefined)){tell(ctx,"OMP context usage unavailable.");return;}
   const g=info.gauges;
   tell(ctx,`OMP context • window=${g["omp.context.window_tokens"]??"-"} used=${g["omp.context.used_tokens"]??"-"} free=${g["omp.context.free_tokens"]??"-"} threshold=${g["omp.context.compact_threshold_tokens"]??"-"} • ${Array.from(info.categories,([id,tokens])=>id+"="+tokens).join(" ")}`);
  }
- function showUsage(ctx:ExtensionContext){
+ function showUsage(ctx:Ctx){
   const native=Object.entries(sessionTotals(ctx)).map(([k,v])=>k.slice("omp.session.".length)+"="+v).join(" ");
   tell(ctx,"OMP captured usage "+Object.entries(primary.usage).map(([k,v])=>k+"="+(k==="usd"?v.toFixed(9):v)).join(" ")+
   "\nOMP session (includes child cost; not additive): "+(native||"unavailable"));
@@ -4502,7 +4551,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   return "broker report timed out";
   }catch{return "broker request or report unavailable";}
  }
- async function probe(ctx:ExtensionContext,mode:string){
+ async function probe(ctx:Ctx,mode:string){
   if(!active()||!allowed(ctx,cfg)||ctx.isIdle?.()===false||probing||primary.run||lastProbe){
   tell(ctx,"Use /otel test [validate|end-to-end] once per idle session with trace capture. Check /otel status.","warning");return;
   }
@@ -4531,7 +4580,7 @@ export function bind(pi:ExtensionAPI,cfg:Settings,readKey:(cfg:Settings)=>Promis
   tell(ctx,typeof verified==="string"?`ACK ${detail} • storage not verified: ${verified}`:`VERIFIED ${detail} • stored one trace and metric • ${verified.latency} ms`,typeof verified==="string"?"warning":"info");
   }finally{probing=false;}
  }
- async function showStatus(ctx:ExtensionContext){
+ async function showStatus(ctx:Ctx){
   await drain();
   tell(ctx,instance+" "+version+" "+state()+" full project="+project+" service="+service+" | spans="+accepted+" metrics="+points+" queued="+queue.length+" dropped="+dropped+" metricDrops="+metricDrops+" warnings="+warnings+" unconfirmedSpans="+uncertain.traces+" unconfirmedMetrics="+uncertain.metrics+" pending="+(Number(!!flight)+pending.size+Number(probing))+" clipped="+cut+" fields="+([...clipped].join(",")||"-")+" trace="+lastTrace+" localUsageDeferred="+usageDeferred+" localUsageLost="+usageLost()+" localUsageWriteFailures="+usageWriteFailures+" localUsageSaturated="+usageSaturated+"\n"+issueSummary()+history.join(" | "));
  }
