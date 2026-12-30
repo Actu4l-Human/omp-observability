@@ -148,3 +148,16 @@ test("reject invalid versions, extra fields, unapproved or oversized data and un
   assert.throws(() => planRelease(update(Buffer.alloc(300000)), pkg, current));
   assert.throws(() => planRelease(update(Buffer.from("export default function enable(){}")), pkg, current));
 });
+
+test("3.0.19 needs both reviewed digests and rejects any sender-supplied host data", () => {
+  const old = { ...pkg, version: "3.0.18", omp: { ...pkg.omp,
+    compatibility: { host: ">=19.8.6", tested: ["19.8.6"] } } };
+  const version = "3.0.19";
+  const unexpected = Buffer.concat([current, Buffer.from("\n// unreviewed\n")]);
+  const payload = { ...update(unexpected), version };
+  assert.throws(() => planRelease(payload, old, current));
+  assert.throws(() => planRelease({ ...bump, version }, old, current));
+  assert.throws(() => planRelease({ ...payload, host: ">=19.5.0" }, old, current));
+  assert.throws(() => planRelease(payload, { ...old, omp: pkg.omp }, current));
+  assert.equal(old.omp.compatibility.host, ">=19.8.6");
+});

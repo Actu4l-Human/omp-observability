@@ -2,14 +2,14 @@
 
 ## Project Overview
 
-`omp-observability` (`@actu4l-human/omp-observability`) is an opt-in TypeScript extension for [Oh My Pi (OMP)](https://github.com/can1357/oh-my-pi) (`>=19.8.6`) that exports session telemetry as bearer-authenticated OTLP/HTTP JSON traces (`/v1/traces`) and metrics (`/v1/metrics`) to an operator-controlled gateway, while providing `/otel` request/context inspection, cost estimation, and local usage snapshots.
+`omp-observability` (`@actu4l-human/omp-observability`) is an opt-in TypeScript extension for [Oh My Pi (OMP)](https://github.com/can1357/oh-my-pi) (`>=19.9.0`) that exports session telemetry as bearer-authenticated OTLP/HTTP JSON traces (`/v1/traces`) and metrics (`/v1/metrics`) to an operator-controlled gateway, while providing `/otel` request/context inspection, cost estimation, and local usage snapshots.
 
 Capture starts **disabled by default** until the active OMP profile explicitly configures a private `observability/settings.json` and `observability/connection.json` without a `DISABLED` stop marker.
 
 ## Directory & Module Map
 
 - `index.ts`: Single runtime extension entry point (`package.json` declares `omp.extensions: ["./index.ts"]`). Implements profile settings/connection validation, stop-marker checks, `/otel` slash commands (`doctor`, `explain`, `test`, `status`, `request`, `context`, `export`, `health`, `on`, `off`, `help`), OpenInference/GenAI span construction, OTLP metric aggregation, and bounded local usage history.
-- `package.json`: Package manifest (`@actu4l-human/omp-observability`, `AGPL-3.0-or-later`), OMP host compatibility declaration (`>=19.8.6`), and unit test script.
+- `package.json`: Package manifest (`@actu4l-human/omp-observability`, `AGPL-3.0-or-later`), OMP host compatibility declaration (`>=19.9.0`), and unit test script.
 - `settings.example.json`: Example schema-2 profile configuration (`identity`, `project`, `validationProject`, `caps`, `retentionDays`, `budgets`, `phoenixOrigin`).
 - `scripts/download-omp.mjs`: Downloads and verifies standalone OMP binaries for CI and CLI testing (MIT-licensed helper; see `scripts/LICENSE-marketplace`).
 - `scripts/sdk-pins.txt` & `scripts/typecheck.sh`: Strict TypeScript validation of `index.ts` against pinned `@oh-my-pi/pi-coding-agent` SDK tarballs in a temporary directory without mutating the repository tree.
@@ -20,7 +20,7 @@ Capture starts **disabled by default** until the active OMP profile explicitly c
 
 ## Tech Stack & Prerequisites
 
-- **Host Runtime**: Oh My Pi `>=19.8.6` (loads `./index.ts` directly; zero runtime `node_modules` installation).
+- **Host Runtime**: Oh My Pi `>=19.9.0` (loads `./index.ts` directly; zero runtime `node_modules` installation).
 - **Development & Tests**: Node.js `>=24` (`"type": "module"`, built-in `node:test`).
 - **Typecheck (POSIX/Linux)**: `bash`, `curl`, `npm`, and `tsc` via `scripts/typecheck.sh` using exact tarball pins in `scripts/sdk-pins.txt`.
 

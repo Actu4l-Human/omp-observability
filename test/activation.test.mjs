@@ -1,3 +1,4 @@
+import pkg from "../package.json" with {type:"json"};
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtempSync, realpathSync, mkdirSync, writeFileSync, copyFileSync, rmSync, chmodSync, existsSync} from 'node:fs';
@@ -45,11 +46,29 @@ test('missing opt-in registers only local help without creating files',async t=>
   assert.equal(existsSync(f.dir),false);
 });
 test('unknown or old OMP never loads export handlers',async t=>{
-  for(const version of [undefined,'19.5.1','19.8.5','19.8.6-beta.1']){
+  const floor=pkg.omp.compatibility.host.slice(2);
+  const newer=pkg.version!=='3.0.18';
+  assert.equal(floor,newer?'19.9.0':'19.8.6');
+  assert.deepEqual(pkg.omp.compatibility.tested,[floor]);
+  for(const version of [undefined,'19.5.1','19.8.5','19.8.6-beta.1',...(newer?[
+    '19.8.6','19.8.16','19.8.99+build','19.9.0-rc.1','19.9.0+','19.9.0+build..1','19.9.0\n','19.09.0'
+  ]:[])]){
     const f=fixture(t);
-    await plugin({...f.pi,pi:{VERSION:version}});
-    assert.match(await f.cmd('test'),/requires OMP 19.8.6/);
+    let reads=0;
+    await plugin({...f.pi,pi:{VERSION:version,getAgentDir(){reads++;return f.agent;}}});
+    assert.ok((await f.cmd('test')).includes('requires OMP '+floor+' or newer.'));
+    assert.equal(reads,0);
     assert.deepEqual(Object.keys(f.events),[]);
+    assert.equal(f.requests.length,0);
+  }
+});
+test('the current release accepts stable builds while preserving opt-in',async t=>{
+  for(const version of ['19.9.0','19.9.0+private.build','19.10.0','20.0.0']){
+    const f=fixture(t);
+    await plugin({...f.pi,pi:{VERSION:version,getAgentDir:()=>f.agent}});
+    assert.match(await f.cmd('test'),/Observability disabled\. To opt in/);
+    assert.deepEqual(Object.keys(f.events),[]);
+    assert.equal(f.requests.length,0);
   }
 });
 for(const [name,changes] of Object.entries({
