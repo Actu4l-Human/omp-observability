@@ -13,7 +13,7 @@ jobs:
       github.repository == 'Actu4l-Human/omp-observability' &&
       github.actor != 'github-actions[bot]' &&
       !github.event.release.draft && !github.event.release.prerelease
-    runs-on: ubuntu-latest
+    runs-on: "${{ contains(fromJSON(vars.LOCAL_RUNNER_ACTORS || '[]'), github.actor) && contains(fromJSON(vars.LOCAL_RUNNER_ACTORS || '[]'), github.triggering_actor) && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON(vars.LOCAL_RUNNER_ACTORS || '[]'), github.event.pull_request.user.login))) && format('local-{0}-{1}-{2}', 'ubuntu-latest', github.run_id, github.run_attempt) || 'ubuntu-latest' }}"
     timeout-minutes: 3
     permissions:
       actions: write
